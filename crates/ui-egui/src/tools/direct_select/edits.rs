@@ -61,8 +61,11 @@ pub(crate) fn apply(app: &mut PhotocraftApp, output: &BezierOutput, refs: &[Path
     // nothing either: the selection and owner from before the release come back when the document is as it was.
     let held_back = (commits && !empty_copy && matches!(&output.change, Some(PathEdit::DuplicateSubpath { .. })))
         .then(|| (app.ui.direct_selection.clone(), Owner::current(app)));
-    if let Some(selection) = output.select.as_ref().filter(|_| !empty_copy) {
-        select(app, selection);
+    if let Some(selection) = output.select.as_ref().filter(|_| !empty_copy)
+        && select(app, selection)
+    {
+        // The next Delete is the path's (#33113), not the last clicked anchor's.
+        surrender_focus(output);
     }
     if pointer.press.is_some() {
         app.ui.direct_selection.press_at = pointer.press;
@@ -130,12 +133,7 @@ pub(crate) fn apply(app: &mut PhotocraftApp, output: &BezierOutput, refs: &[Path
                 && app.ui.direct_selection.anchors.is_empty()
                 && expected == Some(anchor_count(app, r))
             {
-                // The focus is on the anchor's part, not on the overlay's own id.
-                output.edit.response.ctx.memory_mut(|memory| {
-                    if let Some(focused) = memory.focused() {
-                        memory.surrender_focus(focused);
-                    }
-                });
+                surrender_focus(output);
             }
         }
     }
@@ -482,14 +480,56 @@ fn known(key: u64, refs: &[PathRef]) -> Option<PathRef> {
     PathRef::from_key(key).filter(|r| refs.contains(r))
 }
 
-/// The overlay's selection replaces this one and its owner; a running gesture stays.
-fn select(app: &mut PhotocraftApp, selection: &PathSelection) {
+/// A Convert Point click on empty canvas hides the anchors of `target` (#12743): a saved path's as the first Escape
+/// does, a shape layer's as they were before the tool drew them. Both outlast an undo and end with the tool. False for
+/// any other path; `select` then stores a shape layer's selection with its anchors shown.
+fn hide_convert_anchors(app: &mut PhotocraftApp, target: Option<PathRef>) -> bool {
+    let escape_hidden = match target {
+        Some(PathRef::Saved(index)) => Some(index),
+        Some(PathRef::Layer(id)) if super::is_active_shape(app, id) => None,
+        _ => return false,
+    };
+    app.canvas_tools.vector.convert_drawn_shape = None;
+    let escape_tool = escape_hidden.map(|_| Tool::ConvertPoint);
+    app.ui.direct_selection = DirectSelection { escape_hidden, escape_tool, ..Default::default() };
+    true
+}
+
+/// Gives the keyboard back to the canvas: a focused anchor of the overlay takes Delete, also with nothing selected. The
+/// focus is on the anchor's part, not on the overlay's own id.
+fn surrender_focus(output: &BezierOutput) {
+    output.edit.response.ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused() {
+            memory.surrender_focus(focused);
+        }
+    });
+}
+
+/// The overlay's selection replaces this one and its owner; a running gesture stays. True when it hid the anchors
+/// instead ([`hide_convert_anchors`]).
+fn select(app: &mut PhotocraftApp, selection: &PathSelection) -> bool {
     let owner = Owner::current(app);
     let target = selection.path.and_then(PathRef::from_key);
     let anchors = ids(&selection.anchors);
     // Other anchors selected end a run of nudges (`nudge`), also when the first ones come back.
     if app.ui.direct_selection.target != target || app.ui.direct_selection.anchors != anchors {
         app.nudge_bundle.reset();
+    }
+    let mut shown = selection.shown.clone();
+    if app.ui.tool == Tool::ConvertPoint && shown.as_ref().is_some_and(Vec::is_empty) {
+        if hide_convert_anchors(app, target) {
+            return true;
+        }
+        // A shape layer whose anchors cannot be hidden (several layers selected) keeps them drawn, so its next drag
+        // converts as it did before the click.
+        if matches!(target, Some(PathRef::Layer(_))) {
+            shown = None;
+        }
+    }
+    if super::owns(app.ui.tool)
+        && let Some(PathRef::Layer(id)) = target
+    {
+        app.canvas_tools.vector.convert_drawn_shape = app.session.active().map(|st| (st.doc.id, id));
     }
     if let Some(PathRef::Layer(layer)) = target {
         super::mark_shape_drawn(app, layer);
@@ -504,7 +544,7 @@ fn select(app: &mut PhotocraftApp, selection: &PathSelection) {
         target,
         anchors,
         segment: selection.segment.map(|k| [k.subpath, k.knot]),
-        shown: selection.shown.clone(),
+        shown,
         owner,
         editing,
         editing_mods,
@@ -513,6 +553,7 @@ fn select(app: &mut PhotocraftApp, selection: &PathSelection) {
         pressed,
         ..Default::default()
     };
+    false
 }
 
 fn side_name(side: HandleSide) -> &'static str {
@@ -537,16 +578,17 @@ fn doc_knot(app: &PhotocraftApp, r: PathRef, knot: KnotRef) -> Option<photocraft
 }
 
 /// The ⇧ Convert Point lock (#12739): the point `p` of `knot` on `r` moved onto a 45° step about
-/// the anchor; `step` is the rule of the gesture measured — a handle-END drag takes the nearest
+/// the anchor, which stands `shift` from where the document has it (Space moved it during the drag); `step` is the rule of the gesture measured — a handle-END drag takes the nearest
 /// band ([`crate::stroke_constraint::handle_step_nearest_band`], whose (+60,+25) gives
 /// (+60,+60)), a drag from the ANCHOR the step keeping the x component
 /// ([`crate::stroke_constraint::handle_step_keep_x`], whose (+60,+25) gives (+60,0)). `None` when
 /// the helper declines the lock (the unmeasured vertical band, a zero or non-finite offset) and
 /// when the path, subpath or anchor is gone.
-fn shift_lock(app: &PhotocraftApp, r: PathRef, knot: KnotRef, p: Point, step: fn(f64, f64) -> Option<[f64; 2]>) -> Option<Point> {
+fn shift_lock(app: &PhotocraftApp, r: PathRef, knot: KnotRef, shift: Vec2, p: Point, step: fn(f64, f64) -> Option<[f64; 2]>) -> Option<Point> {
     let anchor = doc_knot(app, r, knot)?.anchor;
-    let [dx, dy] = step(p.x - anchor.x, p.y - anchor.y)?;
-    Some(Point::new(anchor.x + dx, anchor.y + dy))
+    let (ax, ay) = (anchor.x + shift.x, anchor.y + shift.y);
+    let [dx, dy] = step(p.x - ax, p.y - ay)?;
+    Some(Point::new(ax + dx, ay + dy))
 }
 
 /// Where the Convert Point tool's ⇧ handle-end drag lands (#12739). The overlay has already
@@ -560,7 +602,7 @@ fn convert_handle_lock(app: &PhotocraftApp, r: PathRef, knot: KnotRef, side: Han
         let from = if matches!(side, HandleSide::In) { k.in_ctrl } else { k.out_ctrl };
         Some(Point::new(from.x + by.x, from.y + by.y))
     });
-    raw.and_then(|raw| shift_lock(app, r, knot, raw, crate::stroke_constraint::handle_step_nearest_band)).unwrap_or(turned)
+    raw.and_then(|raw| shift_lock(app, r, knot, Vec2::ZERO, raw, crate::stroke_constraint::handle_step_nearest_band)).unwrap_or(turned)
 }
 
 /// How the pass that ends an edit left the pointer, for the Convert Point ⇧ lock (#12739).
@@ -619,7 +661,7 @@ fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], too
     match change {
         PathEdit::MoveAnchors { anchors, by, .. } if moved(by.x, by.y) => {
             let mut params = json!({"anchors": ids(anchors), "move": [by.x, by.y]});
-            if convert_tool {
+            if convert_tool && !(dragged && anchors.len() == 1) {
                 params["stepName"] = json!("Drag Path");
             } else if dragged && anchors.len() == 1 {
                 // One anchor is "Drag Anchor Point" in History, two or more the command's
@@ -662,13 +704,18 @@ fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], too
             }
             command_ask(app, r, tool, "path.moveHandle", params);
         }
-        PathEdit::BendSegment { segment, t, by, .. } if moved(by.x, by.y) => {
-            command_ask(app, r, tool, "path.bendSegment", json!({"subpath": segment.subpath, "knot": segment.knot, "t": t, "move": [by.x, by.y]}));
+        PathEdit::BendSegment { segment, t, by, constrain, .. } if moved(by.x, by.y) => {
+            let params = json!({"subpath": segment.subpath, "knot": segment.knot, "t": t, "move": [by.x, by.y], "constrain": constrain});
+            command_ask(app, r, tool, "path.bendSegment", params);
         }
-        PathEdit::Convert { knot, out, .. } => {
+        PathEdit::Convert { knot, by, out, .. } => {
             let mut params = json!({"subpath": knot.subpath, "knot": knot.knot});
+            // Space held during the drag: the anchor moved with its handles, and `out` already includes that move.
+            if moved(by.x, by.y) {
+                params["move"] = json!([by.x, by.y]);
+            }
             if let Some(out) = out {
-                let out = if lock { shift_lock(app, r, *knot, *out, crate::stroke_constraint::handle_step_keep_x).unwrap_or(*out) } else { *out };
+                let out = if lock { shift_lock(app, r, *knot, *by, *out, crate::stroke_constraint::handle_step_keep_x).unwrap_or(*out) } else { *out };
                 params["out"] = json!([out.x, out.y]);
             }
             // ⌥ held at the press on a corner: only the out handle is pulled out, as the preview shows it (#12740).
