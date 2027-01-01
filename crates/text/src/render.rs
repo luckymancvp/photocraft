@@ -11,6 +11,7 @@ use skrifa::{GlyphId, MetadataProvider};
 
 use crate::bitmap_glyphs;
 use crate::color_glyphs::{Ink, Limits, NoPaint, OutlineBounds, Painter, Shape};
+use crate::grid_fit;
 use crate::layout::{DecorationRect, GlyphOrient, PlacedGlyph, TextLayout, effective_horizontal_scale};
 use crate::raster::{Bounds, Coverage, LineSink, Pen, Xform, rect_to};
 use crate::warp::{Placement, Warp};
@@ -971,6 +972,7 @@ pub(crate) fn rasterize_passes(
     let before_bitmaps = limits.work;
     let painted_bitmaps = paint_bitmap_glyphs(layout, &xf, warp, &format, (acc.as_mut_slice(), (w, h)), &mut limits, &mut dirty_rows);
     let edges = calibrated_edge_range(layout, transform, format, warp, antialias);
+    let antialias = grid_fit::coverage_mode(layout, antialias);
     for ((c, _, pass), sub) in colors.iter().zip(pass_rects) {
         if sub.is_empty() {
             continue;

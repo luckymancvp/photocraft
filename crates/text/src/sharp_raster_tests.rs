@@ -6,7 +6,7 @@ use photocraft_doc::TextLayer;
 use photocraft_doc::text::{AntiAlias, CharStyle, TextRun};
 use photocraft_geom::Affine;
 
-use crate::TextEngine;
+use crate::{Rendered, TextEngine, grid_fit, render};
 
 fn sharp(text: &str, style: CharStyle, transform: [f64; 6]) -> TextLayer {
     TextLayer {
@@ -22,11 +22,22 @@ fn style(size_pt: f32) -> CharStyle {
     CharStyle { font_family: "Inter".into(), size_pt, ..Default::default() }
 }
 
+/// `layer` drawn by the grid-fitted raster (`on`) or the standard one, whatever the environment says.
+fn draw(layer: &TextLayer, on: bool) -> Rendered {
+    let mut layout = TextEngine::new().layout(layer, 72.0);
+    layout.grid_fit = on;
+    render::rasterize(&layout, &layer.transform, PixelFormat::RGBA8, layer.antialias)
+}
+
+fn pixels(r: &Rendered) -> Vec<f32> {
+    r.surface.read_region(r.rect)
+}
+
 /// FNV-1a of the rectangle and the 8-bit pixels of `layer`.
 fn fingerprint(layer: &TextLayer) -> u64 {
-    let (_, r) = TextEngine::new().render(layer, 72.0, PixelFormat::RGBA8);
+    let r = draw(layer, false);
     let rect = [r.rect.x0, r.rect.y0, r.rect.x1, r.rect.y1].into_iter().flat_map(i32::to_le_bytes);
-    let pixels = r.surface.read_region(r.rect).into_iter().map(|v| (v * 255.0).round() as u8);
+    let pixels = pixels(&r).into_iter().map(|v| (v * 255.0).round() as u8);
     rect.chain(pixels).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -54,4 +65,20 @@ fn the_standard_sharp_raster_is_unchanged() {
     let got: Vec<(&str, u64)> = cases.iter().map(|(name, layer, _)| (*name, fingerprint(layer))).collect();
     let pinned: Vec<(&str, u64)> = cases.iter().map(|(name, _, pin)| (*name, *pin)).collect();
     assert_eq!(got, pinned);
+}
+
+#[test]
+fn the_grid_fitted_raster_is_off_unless_asked_for() {
+    let on = |v: &str| grid_fit::turned_on(Some(v.as_ref()));
+    assert!(!grid_fit::turned_on(None) && !on("") && !on("0"));
+    assert!(on("1"));
+}
+
+/// Turned type is never hinted, so only the coverage curve tells the two rasters apart there.
+#[test]
+fn grid_fitted_sharp_edges_follow_the_covered_area() {
+    let turned = sharp("Rag", style(24.0), [0.8, 0.6, -0.6, 0.8, 50.0, 50.0]);
+    let area = TextLayer { antialias: AntiAlias::Smooth, ..turned.clone() };
+    assert_eq!(pixels(&draw(&turned, true)), pixels(&draw(&area, false)));
+    assert_ne!(pixels(&draw(&turned, false)), pixels(&draw(&area, false)));
 }

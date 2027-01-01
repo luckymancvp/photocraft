@@ -173,6 +173,8 @@ pub struct TextLayout {
     /// Dynamic Text Block: what each of [`Self::styles`] was scaled by to fit its line. Empty for
     /// ordinary type.
     pub(crate) fitted: Vec<f32>,
+    /// Drawn with the grid-fitted raster of Sharp type ([`crate::grid_fit`]).
+    pub(crate) grid_fit: bool,
 }
 
 impl TextLayout {

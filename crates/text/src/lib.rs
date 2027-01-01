@@ -34,6 +34,7 @@ pub use craft_psd::engine_data;
 pub mod font_class;
 pub mod fonts;
 pub mod glyphs;
+mod grid_fit;
 #[cfg(test)]
 mod justification_spacing_values_tests;
 #[cfg(test)]
@@ -96,7 +97,9 @@ impl TextEngine {
 
     /// Lays out a text layer (text space: pixels, before `layer.transform`).
     pub fn layout(&mut self, layer: &TextLayer, dpi: f32) -> TextLayout {
-        self.layouter.layout(&mut self.fonts, layer, dpi)
+        let mut layout = self.layouter.layout(&mut self.fonts, layer, dpi);
+        layout.grid_fit = grid_fit::enabled();
+        layout
     }
 
     /// Whether `layer` is drawn in the Dynamic Text Block layout. Without a text box, on a path, or
