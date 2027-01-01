@@ -6,6 +6,7 @@ use photocraft_doc::TextLayer;
 use photocraft_doc::text::{AntiAlias, CharStyle, TextRun};
 use photocraft_geom::Affine;
 
+use crate::render::PathEl;
 use crate::{Rendered, TextEngine, grid_fit, render};
 
 fn sharp(text: &str, style: CharStyle, transform: [f64; 6]) -> TextLayer {
@@ -81,4 +82,34 @@ fn grid_fitted_sharp_edges_follow_the_covered_area() {
     let area = TextLayer { antialias: AntiAlias::Smooth, ..turned.clone() };
     assert_eq!(pixels(&draw(&turned, true)), pixels(&draw(&area, false)));
     assert_ne!(pixels(&draw(&turned, false)), pixels(&draw(&area, false)));
+}
+
+/// Every outline point of `text` (document space, y down), by the grid-fitted rules or the standard ones.
+fn points(text: &str, style: CharStyle, on: bool) -> Vec<[f64; 2]> {
+    let layer = sharp(text, style, Affine::IDENTITY.m);
+    let mut layout = TextEngine::new().layout(&layer, 72.0);
+    layout.grid_fit = on;
+    render::outlines(&layout, &layer.transform, None)
+        .into_iter()
+        .flatten()
+        .flat_map(|el| match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+            PathEl::QuadTo(a, p) => vec![a, p],
+            PathEl::CurveTo(a, b, p) => vec![a, b, p],
+            PathEl::Close => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn grid_fitted_faux_italic_leans_three_right_per_twenty_up() {
+    let upright = points("Hp", style(100.0), true);
+    for (on, slant) in [(true, 0.15), (false, 12f64.to_radians().tan())] {
+        let italic = points("Hp", CharStyle { faux_italic: true, ..style(100.0) }, on);
+        assert_eq!(upright.len(), italic.len());
+        for (u, i) in upright.iter().zip(&italic) {
+            assert!((i[1] - u[1]).abs() < 1e-4, "only x moves: {u:?} {i:?}");
+            assert!((i[0] - u[0] + slant * u[1]).abs() < 1e-4, "{on}: {u:?} leans to {i:?}");
+        }
+    }
 }

@@ -20,6 +20,14 @@ const GRID_FIT_ENV: &str = "PHOTOCRAFT_GRID_FIT_SHARP";
 /// raster's `area^2.2` draws them too thin.
 const SHARP_COVERAGE: AntiAlias = AntiAlias::Smooth;
 
+/// The slant of faux italic: how far right a point moves per unit above the baseline, 8.53 degrees.
+/// Measured; the standard 12 degrees ([`crate::render::FAUX_ITALIC_DEG`]) leans too far.
+///
+/// TODO: type that is both faux bold and faux italic got worse with this slant. It preferred 10 to
+/// 11 degrees, but that was measured before faux bold was fitted. Fit it again with both in
+/// place, against Photoshop's pixels; until then the one slant serves both.
+const FAUX_ITALIC_SLANT: f32 = 0.15;
+
 /// Whether new layouts are drawn with the grid-fitted raster.
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -34,4 +42,9 @@ pub(crate) fn turned_on(value: Option<&std::ffi::OsStr>) -> bool {
 /// `layout` in `antialias`.
 pub(crate) fn coverage_mode(layout: &TextLayout, antialias: AntiAlias) -> AntiAlias {
     if layout.grid_fit && antialias == AntiAlias::Sharp { SHARP_COVERAGE } else { antialias }
+}
+
+/// The angle faux italic leans in `layout`, in degrees.
+pub(crate) fn faux_italic_degrees(layout: &TextLayout) -> f32 {
+    if layout.grid_fit { FAUX_ITALIC_SLANT.atan().to_degrees() } else { crate::render::FAUX_ITALIC_DEG }
 }
