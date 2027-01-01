@@ -1,7 +1,7 @@
 //! Rasterizes a [`TextLayout`] into a document-space [`Surface`] of any pixel format.
 
 use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
-use photocraft_doc::text::AntiAlias;
+use photocraft_doc::text::{AntiAlias, CharStyle};
 use photocraft_geom::{Affine, Rect, TILE_SIZE};
 use photocraft_raster::Surface;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
@@ -11,7 +11,7 @@ use skrifa::{GlyphId, MetadataProvider};
 
 use crate::bitmap_glyphs;
 use crate::color_glyphs::{Ink, Limits, NoPaint, OutlineBounds, Painter, Shape};
-use crate::grid_fit;
+use crate::grid_fit::{self, Hinter};
 use crate::layout::{DecorationRect, GlyphOrient, PlacedGlyph, TextLayout, effective_horizontal_scale};
 use crate::raster::{Bounds, Coverage, LineSink, Pen, Xform, rect_to};
 use crate::warp::{Placement, Warp};
@@ -95,6 +95,7 @@ fn plan_color_passes(
     rect: Rect,
     colors: &[(Color, bool, Pass)],
     per_colour: bool,
+    hinter: Option<&Hinter>,
 ) -> Option<(Xform, Vec<Rect>, u64)> {
     let xf = Xform([1.0, 0.0, 0.0, 1.0, -f64::from(rect.x0), -f64::from(rect.y0)]).mul(&Xform(transform.m));
     let whole = Rect::new(0, 0, rect.width() as i32, rect.height() as i32);
@@ -104,7 +105,7 @@ fn plan_color_passes(
     for (_, _, pass) in colors {
         let sub = if per_colour {
             let mut bounds = Bounds::default();
-            draw(layout, &xf, &mut bounds, Some(pass), warp, &[]);
+            draw(layout, &xf, &mut bounds, Some(pass), warp, &[], hinter);
             bounds.rect.map_or(Ok(Rect::EMPTY), rect_from_bounds).ok()?.intersect(&whole)
         } else {
             whole
@@ -119,8 +120,10 @@ fn plan_color_passes(
 }
 
 /// Refuses an ink rectangle or coverage plan that exceeds the renderer's limits.
-pub(crate) fn check_raster_limits(layout: &TextLayout, transform: &Affine, format: PixelFormat, warp: Option<&Warp>) -> Result<(), Rect> {
-    let rect = checked_ink_rect(layout, transform, warp)?;
+pub(crate) fn check_raster_limits(layout: &TextLayout, transform: &Affine, format: PixelFormat, antialias: AntiAlias, warp: Option<&Warp>) -> Result<(), Rect> {
+    let hinter = Hinter::new(layout, transform, antialias, warp);
+    let hinter = hinter.as_ref();
+    let rect = checked_ink_rect(layout, transform, warp, hinter)?;
     if !fits_pixel_budget(rect) {
         return Err(rect);
     }
@@ -129,7 +132,7 @@ pub(crate) fn check_raster_limits(layout: &TextLayout, transform: &Affine, forma
         let format = PixelFormat { alpha: true, ..format };
         if !colors.is_empty()
             && (raster_budget(rect, format, colors.iter().any(|(_, bold, _)| *bold)).is_none()
-                || plan_color_passes(layout, transform, warp, rect, &colors, true).is_none())
+                || plan_color_passes(layout, transform, warp, rect, &colors, true, hinter).is_none())
         {
             return Err(rect);
         }
@@ -335,13 +338,22 @@ pub(crate) fn visible_color_passes(layout: &TextLayout, warp: Option<&Warp>) -> 
 /// lines handed to `sink` in glyph order: the very lines, in the very order, of a serial walk.
 /// [`Coverage`] and [`Bounds`] take them on all cores too, bit for bit as one at a time (#7090).
 /// Glyphs whose index is in `painted_bitmaps` (sorted) already painted as bitmaps and are skipped.
-fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only: Option<&Pass>, warp: Option<&Warp>, painted_bitmaps: &[usize]) {
+/// The glyphs `hinter` has a program for are fitted to the pixel grid.
+fn draw(
+    layout: &TextLayout,
+    transform: &Xform,
+    sink: &mut impl LineSink,
+    only: Option<&Pass>,
+    warp: Option<&Warp>,
+    painted_bitmaps: &[usize],
+    hinter: Option<&Hinter>,
+) {
     let glyphs: Box<dyn Iterator<Item = (usize, &PlacedGlyph)>> = match only {
         Some(p) => Box::new(p.glyphs.iter().filter_map(|&i| Some((i, layout.glyphs.get(i)?)))),
         None => Box::new(layout.glyphs.iter().enumerate()),
     };
     let glyphs = glyphs.filter(|(i, _)| painted_bitmaps.binary_search(i).is_err()).map(|(_, g)| g);
-    draw_glyphs(layout, transform, sink, only.is_none(), warp, glyphs);
+    draw_glyphs(layout, transform, sink, only.is_none(), warp, glyphs, hinter);
     let decorations: Box<dyn Iterator<Item = &DecorationRect>> = match only {
         Some(p) => Box::new(p.decorations.iter().filter_map(|&i| layout.decorations.get(i))),
         None => Box::new(layout.decorations.iter()),
@@ -411,6 +423,7 @@ fn draw_glyphs<'a>(
     bounds_only: bool,
     warp: Option<&Warp>,
     glyphs: impl Iterator<Item = &'a PlacedGlyph>,
+    hinter: Option<&Hinter>,
 ) {
     let mut glyphs = glyphs.peekable();
     let mut batch = Vec::with_capacity(GLYPH_BATCH);
@@ -421,7 +434,7 @@ fn draw_glyphs<'a>(
             .par_iter()
             .map(|g| {
                 let mut lines = Lines(Some(Vec::new()));
-                draw_one(layout, transform, &mut lines, bounds_only, warp, g);
+                draw_one(layout, transform, &mut lines, bounds_only, warp, g, hinter);
                 lines.0
             })
             .collect();
@@ -435,7 +448,7 @@ fn draw_glyphs<'a>(
                 None => {
                     sink.lines(&lines);
                     lines.clear();
-                    draw_one(layout, transform, sink, bounds_only, warp, g);
+                    draw_one(layout, transform, sink, bounds_only, warp, g, hinter);
                 }
             }
         }
@@ -452,15 +465,24 @@ fn draw_glyphs<'a>(
     bounds_only: bool,
     warp: Option<&Warp>,
     glyphs: impl Iterator<Item = &'a PlacedGlyph>,
+    hinter: Option<&Hinter>,
 ) {
     for g in glyphs {
-        draw_one(layout, transform, sink, bounds_only, warp, g);
+        draw_one(layout, transform, sink, bounds_only, warp, g, hinter);
     }
 }
 
 /// One glyph of [`draw`] into `sink`. A colour glyph adds only its extent, and only when
 /// `bounds_only`: its paint is [`paint_color_glyphs`]'s.
-fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bounds_only: bool, warp: Option<&Warp>, g: &PlacedGlyph) {
+fn draw_one(
+    layout: &TextLayout,
+    transform: &Xform,
+    sink: &mut impl LineSink,
+    bounds_only: bool,
+    warp: Option<&Warp>,
+    g: &PlacedGlyph,
+    hinter: Option<&Hinter>,
+) {
     let st = &layout.styles[g.style as usize];
     let face = &layout.faces[g.face as usize];
     let Ok(font) = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index) else {
@@ -497,7 +519,15 @@ fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bo
     let Some(outline) = font.outline_glyphs().get(GlyphId::new(g.id)) else {
         return;
     };
-    let settings = || DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords));
+    let fit = hinter.and_then(|h| h.fit(g, &glyph));
+    let glyph = fit.as_ref().map_or(glyph, |f| f.glyph);
+    // A hinted outline comes at its size on the pixel grid, `scale` times the text size.
+    let scale = fit.as_ref().map_or(1.0, |f| f.scale);
+    let settings = || match &fit {
+        // Not pedantic: a glyph whose program fails is drawn as far as the program got.
+        Some(f) => DrawSettings::hinted(f.instance, false),
+        None => DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords)),
+    };
     // Faux bold thickens the outline in font units, before faux italic and scaling, so the
     // slant and proportions apply to the bold shape as they do to a real bold face. Other
     // glyphs draw straight into the pen.
@@ -507,7 +537,7 @@ fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bo
         if outline.draw(settings(), &mut shape).is_err() {
             return;
         }
-        grid_fit::embolden(layout, &mut shape, f64::from(faux_bold_radius(face.size_px)));
+        grid_fit::embolden(layout, &mut shape, f64::from(faux_bold_radius(face.size_px)) * scale);
         bold = Some(shape);
     }
     let settings = settings();
@@ -772,12 +802,17 @@ fn draw_glyph(
     }
 }
 
+/// The vertical scale a style draws with: 1 when its own is not usable.
+pub(crate) fn vertical_scale(st: &CharStyle) -> f64 {
+    f64::from(if st.vertical_scale > 0.0 { st.vertical_scale } else { 1.0 })
+}
+
 /// Font units (scaled to px, y up) → text space for a placed glyph: scales, faux italic,
 /// baseline shift, and the vertical-type orientation.
 fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> Xform {
     let Some(st) = layout.styles.get(g.style as usize) else { return Xform([1.0, 0.0, 0.0, -1.0, g.x as f64, g.y as f64]) };
     let hs = f64::from(effective_horizontal_scale(st));
-    let vs = if st.vertical_scale > 0.0 { st.vertical_scale } else { 1.0 } as f64;
+    let vs = vertical_scale(st);
     let skew_deg = if st.faux_italic { grid_fit::faux_italic_degrees(layout) } else { 0.0 } + face_skew_deg;
     let skew = (skew_deg as f64).to_radians().tan() * vs;
     let shift = (st.baseline_shift_pt * layout.px_per_pt) as f64;
@@ -836,7 +871,9 @@ fn color_in(format: &PixelFormat, c: &Color) -> Vec<f32> {
     }
 }
 
-/// Document-space bounds of the drawn text (integer pixel rectangle).
+/// Document-space bounds of the drawn text (integer pixel rectangle). Hinting
+/// ([`crate::grid_fit`]), which depends on the anti-alias mode, is left out: it can move the top and
+/// the bottom of the drawn pixels ([`Rendered::rect`]) by about a pixel.
 pub fn ink_rect(layout: &TextLayout, transform: &Affine) -> Rect {
     ink_rect_warped(layout, transform, None)
 }
@@ -861,19 +898,19 @@ fn rect_from_bounds([x0, y0, x1, y1]: [f64; 4]) -> Result<Rect, Rect> {
 /// or `None` when nothing is drawn.
 pub fn ink_bounds(layout: &TextLayout) -> Option<[f64; 4]> {
     let mut b = Bounds::default();
-    draw(layout, &Xform::IDENTITY, &mut b, None, None, &[]);
+    draw(layout, &Xform::IDENTITY, &mut b, None, None, &[], None);
     b.rect
 }
 
 /// [`ink_rect`] of warped text.
 pub fn ink_rect_warped(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>) -> Rect {
-    checked_ink_rect(layout, transform, warp).unwrap_or(Rect::EMPTY)
+    checked_ink_rect(layout, transform, warp, None).unwrap_or(Rect::EMPTY)
 }
 
 /// Missing ink has an empty rectangle. Ink outside the supported span is a refusal.
-fn checked_ink_rect(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>) -> Result<Rect, Rect> {
+fn checked_ink_rect(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>, hinter: Option<&Hinter>) -> Result<Rect, Rect> {
     let mut b = Bounds::default();
-    draw(layout, &Xform(transform.m), &mut b, None, warp, &[]);
+    draw(layout, &Xform(transform.m), &mut b, None, warp, &[], hinter);
     b.rect.map_or(Ok(Rect::EMPTY), rect_from_bounds)
 }
 
@@ -906,14 +943,14 @@ pub(crate) fn rasterize_checked(
 /// allocation that fails while rasterizing is not foreseen.
 pub fn renders(layout: &TextLayout, transform: &Affine, format: PixelFormat, warp: Option<&Warp>) -> bool {
     let format = PixelFormat { alpha: true, ..format };
-    let Ok(rect) = checked_ink_rect(layout, transform, warp) else { return false };
+    let Ok(rect) = checked_ink_rect(layout, transform, warp, None) else { return false };
     if rect.is_empty() || !fits_pixel_budget(rect) {
         return false;
     }
     let colors = visible_color_passes(layout, warp);
     !colors.is_empty()
         && raster_budget(rect, format, colors.iter().any(|(_, bold, _)| *bold)).is_some()
-        && plan_color_passes(layout, transform, warp, rect, &colors, true).is_some()
+        && plan_color_passes(layout, transform, warp, rect, &colors, true, None).is_some()
         && !paints_color_glyphs(layout, warp)
 }
 
@@ -943,7 +980,9 @@ pub(crate) fn rasterize_passes(
     max_pass_pixels: u64,
 ) -> Result<Rendered, Rect> {
     let format = PixelFormat { alpha: true, ..format };
-    let rect = checked_ink_rect(layout, transform, warp)?;
+    let hinter = Hinter::new(layout, transform, antialias, warp);
+    let hinter = hinter.as_ref();
+    let rect = checked_ink_rect(layout, transform, warp, hinter)?;
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     if !fits_pixel_budget(rect) {
         return Err(rect);
@@ -956,7 +995,7 @@ pub(crate) fn rasterize_passes(
     let stride = n + 1;
     let any_bold = colors.iter().any(|(_, b, _)| *b);
     let budget = raster_budget(rect, format, any_bold).ok_or(rect)?;
-    let (xf, pass_rects, pass_pixels) = plan_color_passes(layout, transform, warp, rect, &colors, per_colour).ok_or(rect)?;
+    let (xf, pass_rects, pass_pixels) = plan_color_passes(layout, transform, warp, rect, &colors, per_colour, hinter).ok_or(rect)?;
     let work = max_pass_pixels.checked_sub(pass_pixels).ok_or(rect)?;
     // Premultiplied accumulation.
     let mut acc = zeroed(w * h * stride).ok_or(rect)?;
@@ -980,7 +1019,7 @@ pub(crate) fn rasterize_passes(
         let (sw, sh) = (sub.width() as usize, sub.height() as usize);
         let xf = Xform([1.0, 0.0, 0.0, 1.0, -sub.x0 as f64, -sub.y0 as f64]).mul(&xf);
         let mut cov = Coverage::try_new(sw, sh).ok_or(rect)?;
-        draw(layout, &xf, &mut cov, Some(pass), warp, &painted_bitmaps);
+        draw(layout, &xf, &mut cov, Some(pass), warp, &painted_bitmaps, hinter);
         let cov = cov.finish().ok_or(rect)?;
         let comps = color_in(&format, c);
         let a = c.alpha.clamp(0.0, 1.0);
@@ -1226,7 +1265,7 @@ mod tests {
                     let shape = TextShape::Path { path: path.clone(), start: 20.0, end, flip, lower_half: false };
                     let warp = Warp::on_path(&shape).unwrap();
                     let mut bounds = Bounds::default();
-                    draw(&layout, &Xform::IDENTITY, &mut bounds, None, Some(&warp), &[]);
+                    draw(&layout, &Xform::IDENTITY, &mut bounds, None, Some(&warp), &[], None);
                     match (bounds.rect, expected) {
                         (None, None) => {}
                         (Some(r), Some((a, b))) => {
@@ -1250,18 +1289,18 @@ mod tests {
         use super::{Bounds, Coverage, Xform, draw, draw_one};
 
         let mut serial_bounds = Bounds::default();
-        layout.glyphs.iter().for_each(|g| draw_one(layout, &Xform::IDENTITY, &mut serial_bounds, true, None, g));
+        layout.glyphs.iter().for_each(|g| draw_one(layout, &Xform::IDENTITY, &mut serial_bounds, true, None, g, None));
         let mut bounds = Bounds::default();
-        draw(layout, &Xform::IDENTITY, &mut bounds, None, None, &[]);
+        draw(layout, &Xform::IDENTITY, &mut bounds, None, None, &[], None);
         let [x0, y0, x1, y1] = bounds.rect.expect("the text has ink");
         assert_eq!(Some([x0, y0, x1, y1]), serial_bounds.rect);
 
         let xf = Xform([1.0, 0.0, 0.0, 1.0, 1.0 - x0, 1.0 - y0]);
         let (w, h) = ((x1 - x0).ceil() as usize + 2, (y1 - y0).ceil() as usize + 2);
         let mut serial = Coverage::try_new(w, h).unwrap();
-        layout.glyphs.iter().for_each(|g| draw_one(layout, &xf, &mut serial, false, None, g));
+        layout.glyphs.iter().for_each(|g| draw_one(layout, &xf, &mut serial, false, None, g, None));
         let mut batched = Coverage::try_new(w, h).unwrap();
-        draw(layout, &xf, &mut batched, None, None, &[]);
+        draw(layout, &xf, &mut batched, None, None, &[], None);
         let (serial, batched) = (serial.finish().unwrap(), batched.finish().unwrap());
         assert!(serial.iter().any(|&c| c > 0.0), "the serial walk drew ink");
         let differ = serial.iter().zip(&batched).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
@@ -1307,7 +1346,7 @@ mod tests {
         let layout = crate::TextEngine::new().layout(&layer, 72.0);
         let over = layout.glyphs.iter().filter(|g| {
             let mut lines = Lines(Some(Vec::new()));
-            draw_one(&layout, &Xform::IDENTITY, &mut lines, false, None, g);
+            draw_one(&layout, &Xform::IDENTITY, &mut lines, false, None, g, None);
             lines.0.is_none()
         });
         assert!(over.count() > 0, "a glyph draws more than {GLYPH_LINES} lines");
@@ -1316,7 +1355,7 @@ mod tests {
 
     #[test]
     fn redraw_preflight_charges_clipped_color_passes() {
-        use super::{DecorationRect, MAX_PASS_PIXELS, TextLayout, check_raster_limits, ink_rect, raster_budget};
+        use super::{AntiAlias, DecorationRect, MAX_PASS_PIXELS, TextLayout, check_raster_limits, ink_rect, raster_budget};
         use photocraft_color::Color;
         use photocraft_doc::text::CharStyle;
         use photocraft_geom::Affine;
@@ -1332,7 +1371,7 @@ mod tests {
         let transform = Affine::translate(250.0, -285.0);
         let rect = ink_rect(&layout, &transform);
         assert!(raster_budget(rect, format, false).is_some(), "only the cumulative pass budget is exceeded");
-        assert_eq!(check_raster_limits(&layout, &transform, format, None), Err(rect));
+        assert_eq!(check_raster_limits(&layout, &transform, format, AntiAlias::Sharp, None), Err(rect));
 
         layout.decorations = (0..64)
             .map(|i| {
@@ -1342,7 +1381,7 @@ mod tests {
             .collect();
         let rect = ink_rect(&layout, &transform);
         assert!(u64::from(rect.width()) * u64::from(rect.height()) * 64 > MAX_PASS_PIXELS);
-        assert!(check_raster_limits(&layout, &transform, format, None).is_ok(), "disjoint colors only pay for the bands they occupy");
+        assert!(check_raster_limits(&layout, &transform, format, AntiAlias::Sharp, None).is_ok(), "disjoint colors only pay for the bands they occupy");
     }
 
     #[test]
@@ -1390,13 +1429,13 @@ mod tests {
         };
         let format = PixelFormat::RGBA8;
         let transform = Affine { m: [MAX_PIXELS as f64, 0.0, 0.0, 1.0, 0.0, 0.0] };
-        let result = check_raster_limits(&layout, &transform, format, None);
+        let result = check_raster_limits(&layout, &transform, format, AntiAlias::Sharp, None);
         let refused = Rect::new(-1, -1, MAX_PIXELS as i32 * 4 + 1, 2);
         assert_eq!(result, Err(refused));
         assert_eq!(rasterize_checked(&layout, &transform, format, AntiAlias::Sharp, None).err(), Some(refused));
 
         layout.decorations.clear();
-        assert_eq!(check_raster_limits(&layout, &transform, format, None), Ok(()));
+        assert_eq!(check_raster_limits(&layout, &transform, format, AntiAlias::Sharp, None), Ok(()));
         assert!(rasterize_checked(&layout, &transform, format, AntiAlias::Sharp, None).unwrap().rect.is_empty());
     }
 

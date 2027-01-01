@@ -5,9 +5,14 @@ use photocraft_color::PixelFormat;
 use photocraft_doc::TextLayer;
 use photocraft_doc::text::{AntiAlias, CharStyle, TextRun};
 use photocraft_geom::Affine;
+use skrifa::MetadataProvider;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
 
+use crate::grid_fit::Hinter;
+use crate::raster::Xform;
 use crate::render::PathEl;
-use crate::{Rendered, TextEngine, grid_fit, render};
+use crate::{Rendered, TextEngine, TextLayout, grid_fit, render};
 
 fn sharp(text: &str, style: CharStyle, transform: [f64; 6]) -> TextLayer {
     TextLayer {
@@ -75,7 +80,7 @@ fn the_grid_fitted_raster_is_off_unless_asked_for() {
     assert!(on("1"));
 }
 
-/// Turned type is never hinted, so only the coverage curve tells the two rasters apart there.
+/// Turned type is not hinted, so only the coverage curve tells the two rasters apart there.
 #[test]
 fn grid_fitted_sharp_edges_follow_the_covered_area() {
     let turned = sharp("Rag", style(24.0), [0.8, 0.6, -0.6, 0.8, 50.0, 50.0]);
@@ -133,4 +138,96 @@ fn grid_fitted_faux_bold_grows_right_and_down() {
             assert!((b - p - g).abs() < 1e-3, "{on}: {plain:?} thickened to {bold:?}, expected it to grow by {grown:?}");
         }
     }
+}
+
+/// The on- and off-curve points of an outline, as skrifa draws it.
+#[derive(Default)]
+struct Points(Vec<(f32, f32)>);
+
+impl OutlinePen for Points {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push((x, y));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.push((x, y));
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0.extend([(cx, cy), (x, y)]);
+    }
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.0.extend([(ax, ay), (bx, by), (x, y)]);
+    }
+    fn close(&mut self) {}
+}
+
+#[test]
+fn hinting_moves_points_up_and_down_only() {
+    let layer = sharp("Hamburgefonstiv", style(13.7), [1.0, 0.0, 0.0, 1.0, 20.3, 48.3]);
+    let mut layout = TextEngine::new().layout(&layer, 72.0);
+    layout.grid_fit = true;
+    let hinter = Hinter::new(&layout, &layer.transform, AntiAlias::Sharp, None).unwrap();
+    let mut moved = 0;
+    for g in &layout.glyphs {
+        let at = Xform([1.0, 0.0, 0.0, -1.0, f64::from(g.x), f64::from(g.y)]);
+        let fit = hinter.fit(g, &at).unwrap();
+        assert_eq!(fit.glyph.0[4], at.0[4], "the glyph keeps its place on the line");
+        let face = &layout.faces[g.face as usize];
+        let font = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index).unwrap();
+        let outline = font.outline_glyphs().get(skrifa::GlyphId::new(g.id)).unwrap();
+        let (mut hinted, mut plain) = (Points::default(), Points::default());
+        outline.draw(DrawSettings::hinted(fit.instance, false), &mut hinted).unwrap();
+        outline.draw(DrawSettings::unhinted(Size::new(face.size_px), LocationRef::default()), &mut plain).unwrap();
+        assert_eq!(hinted.0.len(), plain.0.len());
+        for (h, p) in hinted.0.iter().zip(&plain.0) {
+            // The hinter works in 1/64 pixels; points between two others round once more.
+            assert!((h.0 - p.0).abs() <= 1.0 / 32.0, "{p:?} moved sideways to {h:?}");
+            moved += usize::from((h.1 - p.1).abs() > 0.1);
+        }
+    }
+    assert!(moved > 0, "the program fitted nothing");
+}
+
+#[test]
+fn hinted_type_is_drawn_from_a_whole_pixel_baseline() {
+    let at = |y: f64| draw(&sharp("Hagp", style(21.0), [1.0, 0.0, 0.0, 1.0, 20.3, y]), true);
+    let (off, on) = (at(648.497), at(649.0));
+    assert_eq!(off.rect, on.rect);
+    assert_eq!(pixels(&off), pixels(&on));
+}
+
+/// `font` with its TrueType programs renamed away and none declared for its glyphs.
+fn without_programs(font: &[u8]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    for record in (0..tables).map(|i| 12 + 16 * i) {
+        match &font[record..record + 4] {
+            // The names keep the directory in order.
+            b"fpgm" => font[record + 3] = b'n',
+            b"prep" => font[record + 3] = b'q',
+            b"maxp" => {
+                let at = u32::from_be_bytes([font[record + 8], font[record + 9], font[record + 10], font[record + 11]]) as usize;
+                // maxSizeOfInstructions
+                font[at + 26..at + 28].fill(0);
+            }
+            _ => {}
+        }
+    }
+    font
+}
+
+#[test]
+fn a_font_without_a_program_is_not_hinted() {
+    let layer = sharp("Hagp", style(21.0), [1.0, 0.0, 0.0, 1.0, 20.3, 48.3]);
+    let mut layout = TextEngine::new().layout(&layer, 72.0);
+    let render = |l: &TextLayout, antialias| render::rasterize(l, &layer.transform, PixelFormat::RGBA8, antialias);
+    // Unhinted Sharp type is the covered area, as Smooth draws it.
+    let unhinted = pixels(&render(&layout, AntiAlias::Smooth));
+    layout.grid_fit = true;
+    assert_ne!(pixels(&render(&layout, AntiAlias::Sharp)), unhinted, "Inter has a program");
+    for face in &mut layout.faces {
+        let bare = without_programs(face.font.data.as_ref());
+        face.font = parley::FontData::new(parley::fontique::Blob::new(std::sync::Arc::new(bare)), 0);
+    }
+    assert!(Hinter::new(&layout, &layer.transform, AntiAlias::Sharp, None).is_none());
+    assert_eq!(pixels(&render(&layout, AntiAlias::Sharp)), unhinted);
 }

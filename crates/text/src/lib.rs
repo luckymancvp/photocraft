@@ -206,7 +206,7 @@ impl TextEngine {
     ) -> Result<(), photocraft_geom::Rect> {
         let layout = self.layout(layer, dpi);
         let warp = render::layout_deform(&layout, layer);
-        render::check_raster_limits(&layout, transform, format, warp.as_ref())
+        render::check_raster_limits(&layout, transform, format, layer.antialias, warp.as_ref())
     }
 
     /// Re-renders `layer.cache` from its model. Returns the document-space rectangle drawn.

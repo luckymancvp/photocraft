@@ -475,7 +475,7 @@ fn checked_redraw_reports_layered_colour_glyph_work_exhaustion() {
     assert!(rasterize_passes(&plain, &xf, format, AntiAlias::Sharp, None, true, limit).is_ok());
 
     let mixed = layout_with("IH", font, Color::BLACK);
-    assert!(check_raster_limits(&mixed, &xf, format, None).is_ok());
+    assert!(check_raster_limits(&mixed, &xf, format, AntiAlias::Sharp, None).is_ok());
     assert_eq!(rasterize_passes(&mixed, &xf, format, AntiAlias::Sharp, None, true, limit).err(), Some(ink_rect(&mixed, &xf)));
     assert!(rasterize_passes(&mixed, &xf, format, AntiAlias::Sharp, None, true, MAX_PASS_PIXELS).is_ok());
 
