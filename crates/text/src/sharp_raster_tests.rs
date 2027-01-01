@@ -113,3 +113,24 @@ fn grid_fitted_faux_italic_leans_three_right_per_twenty_up() {
         }
     }
 }
+
+/// The ink of `text` at the origin (x0, y0, x1, y1, y down), not rounded to pixels.
+fn ink(text: &str, style: CharStyle, on: bool) -> [f64; 4] {
+    let mut layout = TextEngine::new().layout(&sharp(text, style, Affine::IDENTITY.m), 72.0);
+    layout.grid_fit = on;
+    render::ink_bounds(&layout).unwrap()
+}
+
+#[test]
+fn grid_fitted_faux_bold_grows_right_and_down() {
+    let size = 72.0;
+    let r = f64::from(render::faux_bold_radius(size));
+    let bold = CharStyle { faux_bold: true, ..style(size) };
+    let plain = ink("H", style(size), true);
+    for (on, grown) in [(true, [0.0, 0.0, 2.0 * r, r]), (false, [-r, -r, r, r])] {
+        let bold = ink("H", bold.clone(), on);
+        for ((b, p), g) in bold.iter().zip(plain).zip(grown) {
+            assert!((b - p - g).abs() < 1e-3, "{on}: {plain:?} thickened to {bold:?}, expected it to grow by {grown:?}");
+        }
+    }
+}

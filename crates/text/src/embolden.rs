@@ -74,9 +74,17 @@ impl Outline {
     /// so it grows a little instead of a long miter. Nothing moves for a non-finite or non-positive `r`, or an
     /// outline without area.
     pub(crate) fn embolden(&mut self, r: f64) {
-        if !(r.is_finite() && r > 0.0) {
+        self.embolden_xy(r, r);
+    }
+
+    /// [`Self::embolden`] by `rx` on the left and right and `ry` above and below: the moves of the
+    /// larger of the two, each axis scaled to its own.
+    pub(crate) fn embolden_xy(&mut self, rx: f64, ry: f64) {
+        let r = rx.max(ry);
+        if !(rx.is_finite() && ry.is_finite() && rx >= 0.0 && ry >= 0.0 && r > 0.0) {
             return;
         }
+        let (kx, ky) = (rx / r, ry / r);
         let area = self.signed_area();
         if !area.is_finite() || area == 0.0 {
             return;
@@ -86,9 +94,17 @@ impl Outline {
         for c in &mut self.contours {
             let shifts = shifts(&c.pts, r, sign);
             for (p, s) in c.pts.iter_mut().zip(shifts) {
-                p.0 += s.0;
-                p.1 += s.1;
+                p.0 += s.0 * kx;
+                p.1 += s.1 * ky;
             }
+        }
+    }
+
+    /// Move every point by `(dx, dy)` (y up).
+    pub(crate) fn translate(&mut self, dx: f64, dy: f64) {
+        for p in self.contours.iter_mut().flat_map(|c| &mut c.pts) {
+            p.0 += dx;
+            p.1 += dy;
         }
     }
 

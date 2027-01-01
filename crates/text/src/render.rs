@@ -507,7 +507,7 @@ fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bo
         if outline.draw(settings(), &mut shape).is_err() {
             return;
         }
-        shape.embolden(f64::from(faux_bold_radius(face.size_px)));
+        grid_fit::embolden(layout, &mut shape, f64::from(faux_bold_radius(face.size_px)));
         bold = Some(shape);
     }
     let settings = settings();
