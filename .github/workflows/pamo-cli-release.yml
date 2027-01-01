@@ -1,0 +1,95 @@
+# Builds photocraft-cli for Linux from this branch (PhotoCraft 0.25.0 plus the every-line composer
+# patch) and publishes it as a GitHub release of this fork. Not an official PhotoCraft release:
+# unsigned, CLI only. Same build recipe as packaging/linux/package.sh (release profile, locked,
+# heif feature, craft-i18n language data embedded).
+name: Patched CLI release
+
+on:
+  push:
+    tags: ["v*-everyline.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, e.g. v0.25.0-everyline.1"
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pamo-cli-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Debian 12 userland: the binary then runs on glibc 2.36 and newer.
+    container: rust:1-bookworm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Language data (storytold/craft-i18n at craft-i18n.rev)
+        run: |
+          rev=$(tr -d '[:space:]' < craft-i18n.rev)
+          git init -q "$RUNNER_TEMP/craft-i18n"
+          cd "$RUNNER_TEMP/craft-i18n"
+          git remote add origin https://github.com/storytold/craft-i18n.git
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q FETCH_HEAD
+          echo "CRAFT_I18N_DIR=$RUNNER_TEMP/craft-i18n" >> "$GITHUB_ENV"
+          echo "CRAFT_I18N_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: cargo build --release --locked -p photocraft -p photocraft-cli --features heif --bin photocraft-cli
+      - name: Smoke test
+        run: target/release/photocraft-cli --version
+      - name: Package
+        run: |
+          name="photocraft-cli-${TAG#v}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/release/photocraft-cli LICENSE-APACHE LICENSE-MIT NOTICE PATCHES.md "dist/$name/"
+          strip "dist/$name/photocraft-cli"
+          "dist/$name/photocraft-cli" --version
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photocraft-cli-linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          rm -f *.tar.gz.sha256
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" \
+            --title "photocraft-cli ${TAG#v} (patched, Linux)" --notes-file ../PATCHES.md
+          gh release upload "$TAG" *.tar.gz SHA256SUMS.txt --clobber
