@@ -92,41 +92,6 @@ impl Outline {
         }
     }
 
-    /// TEMPORARY (Task 3 fitting): grow by `rx` horizontally and `ry` vertically (the shifts of a
-    /// unit radius, scaled per axis).
-    pub(crate) fn embolden_xy(&mut self, rx: f64, ry: f64) {
-        if (rx - ry).abs() < 1e-12 {
-            self.embolden(rx);
-            return;
-        }
-        let area = self.signed_area();
-        if !area.is_finite() || area == 0.0 || !(rx >= 0.0 && ry >= 0.0) {
-            return;
-        }
-        let sign = if area > 0.0 { 1.0 } else { -1.0 };
-        let r = rx.max(ry);
-        if !(r > 0.0) {
-            return;
-        }
-        for c in &mut self.contours {
-            let shifts = shifts(&c.pts, r, sign);
-            for (p, s) in c.pts.iter_mut().zip(shifts) {
-                p.0 += s.0 * rx / r;
-                p.1 += s.1 * ry / r;
-            }
-        }
-    }
-
-    /// TEMPORARY (Task 3 fitting): move every point by `(dx, dy)` (y up).
-    pub(crate) fn translate(&mut self, dx: f64, dy: f64) {
-        for c in &mut self.contours {
-            for p in &mut c.pts {
-                p.0 += dx;
-                p.1 += dy;
-            }
-        }
-    }
-
     /// Draw the outline into `pen`.
     pub(crate) fn replay(&self, pen: &mut impl OutlinePen) {
         let f = |v: f64| v as f32;
