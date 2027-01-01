@@ -31,6 +31,81 @@ pub fn faux_bold_radius(size_px: f32) -> f32 {
     (size_px / 72.0).max((size_px / 40.0).min(0.45))
 }
 
+/// TEMPORARY experiment knobs (Task 3 fitting), read once from the environment. Defaults keep the
+/// current behaviour. Not for commit.
+pub(crate) struct Knobs {
+    pub hint: Option<skrifa::outline::SmoothMode>,
+    pub plm: bool,
+    pub snap: bool,
+    pub sharp_exp: f32,
+    pub fb: [f64; 4],
+    pub fb_after_hint: bool,
+    pub fi_deg: f32,
+    pub snap26: bool,
+}
+pub(crate) fn knobs() -> &'static Knobs {
+    static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
+    K.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).ok();
+        let hint = match var("PC_T3_HINT").as_deref() {
+            Some("light") => Some(skrifa::outline::SmoothMode::Light),
+            Some("normal") => Some(skrifa::outline::SmoothMode::Normal),
+            Some("lcd") => Some(skrifa::outline::SmoothMode::Lcd),
+            _ => None,
+        };
+        let fb = var("PC_T3_FB").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|v| v.len() == 4).map_or([1.0, 1.0, 0.0, 0.0], |v| [v[0], v[1], v[2], v[3]]);
+        Knobs {
+            hint,
+            plm: var("PC_T3_PLM").is_none_or(|v| v != "0"),
+            snap: var("PC_T3_SNAP").is_none_or(|v| v != "0"),
+            sharp_exp: var("PC_T3_SHARP_EXP").and_then(|v| v.parse().ok()).unwrap_or(2.2),
+            fb,
+            fb_after_hint: var("PC_T3_FB_AFTER").is_none_or(|v| v != "0"),
+            fi_deg: var("PC_T3_FI_DEG").and_then(|v| v.parse().ok()).unwrap_or(FAUX_ITALIC_DEG),
+            snap26: var("PC_T3_SNAP26").is_some_and(|v| v == "1"),
+        }
+    })
+}
+
+/// Hinting instances for the glyphs of one render, keyed by (face, style), and the vertical scale
+/// of the transform they were made for.
+pub(crate) struct Hints {
+    by: std::collections::HashMap<(u32, u32), (skrifa::outline::HintingInstance, f64)>,
+}
+
+impl Hints {
+    pub(crate) fn new(layout: &TextLayout, transform: &Xform, warp: Option<&Warp>, antialias: AntiAlias) -> Option<Hints> {
+        use skrifa::raw::TableProvider;
+        let k = knobs();
+        let mode = k.hint?;
+        let [a, b, c, d, ..] = transform.0;
+        if antialias != AntiAlias::Sharp || warp.is_some() || layout.vertical || b.abs() > 1e-9 || c.abs() > 1e-9 || !(d > 0.0 && a > 0.0) {
+            return None;
+        }
+        let mut by = std::collections::HashMap::new();
+        for g in &layout.glyphs {
+            if g.orient != GlyphOrient::Horizontal || by.contains_key(&(g.face, g.style)) {
+                continue;
+            }
+            let (Some(face), Some(st)) = (layout.faces.get(g.face as usize), layout.styles.get(g.style as usize)) else { continue };
+            let Ok(font) = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
+            let outlines = font.outline_glyphs();
+            if font.glyf().is_err() || !outlines.prefer_interpreter() {
+                continue;
+            }
+            let vs = if st.vertical_scale > 0.0 { f64::from(st.vertical_scale) } else { 1.0 };
+            let scale = vs * d;
+            let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+            let target = skrifa::outline::Target::Smooth { mode, symmetric_rendering: true, preserve_linear_metrics: k.plm };
+            let options = skrifa::outline::HintingOptions { engine: skrifa::outline::Engine::Interpreter, target };
+            if let Ok(inst) = skrifa::outline::HintingInstance::new(&outlines, Size::new((f64::from(face.size_px) * scale) as f32), LocationRef::new(&coords), options) {
+                by.insert((g.face, g.style), (inst, scale));
+            }
+        }
+        (!by.is_empty()).then_some(Hints { by })
+    }
+}
+
 /// Largest raster we produce (pixels), as a guard against absurd sizes.
 const MAX_PIXELS: u64 = 256 * 1024 * 1024;
 /// Cumulative work budget across the colour passes of one render, in coverage pixels and the
@@ -94,6 +169,7 @@ fn plan_color_passes(
     rect: Rect,
     colors: &[(Color, bool, Pass)],
     per_colour: bool,
+    hints: Option<&Hints>,
 ) -> Option<(Xform, Vec<Rect>, u64)> {
     let xf = Xform([1.0, 0.0, 0.0, 1.0, -f64::from(rect.x0), -f64::from(rect.y0)]).mul(&Xform(transform.m));
     let whole = Rect::new(0, 0, rect.width() as i32, rect.height() as i32);
@@ -103,7 +179,7 @@ fn plan_color_passes(
     for (_, _, pass) in colors {
         let sub = if per_colour {
             let mut bounds = Bounds::default();
-            draw(layout, &xf, &mut bounds, Some(pass), warp, &[]);
+            draw_fitted(layout, &xf, &mut bounds, Some(pass), warp, &[], hints);
             bounds.rect.map_or(Ok(Rect::EMPTY), rect_from_bounds).ok()?.intersect(&whole)
         } else {
             whole
@@ -128,7 +204,7 @@ pub(crate) fn check_raster_limits(layout: &TextLayout, transform: &Affine, forma
         let format = PixelFormat { alpha: true, ..format };
         if !colors.is_empty()
             && (raster_budget(rect, format, colors.iter().any(|(_, bold, _)| *bold)).is_none()
-                || plan_color_passes(layout, transform, warp, rect, &colors, true).is_none())
+                || plan_color_passes(layout, transform, warp, rect, &colors, true, None).is_none())
         {
             return Err(rect);
         }
@@ -167,7 +243,8 @@ pub(crate) fn shape_antialias_coverage(cv: f32, mode: AntiAlias) -> f32 {
         AntiAlias::Smooth => cv,
         AntiAlias::Strong => cv.powf(0.55),
         AntiAlias::Crisp => cv.powf(1.35),
-        AntiAlias::Sharp | AntiAlias::Windows | AntiAlias::WindowsLcd => cv.powf(2.2),
+        AntiAlias::Sharp => cv.powf(knobs().sharp_exp),
+        AntiAlias::Windows | AntiAlias::WindowsLcd => cv.powf(2.2),
     }
 }
 
@@ -335,12 +412,17 @@ pub(crate) fn visible_color_passes(layout: &TextLayout, warp: Option<&Warp>) -> 
 /// [`Coverage`] and [`Bounds`] take them on all cores too, bit for bit as one at a time (#7090).
 /// Glyphs whose index is in `painted_bitmaps` (sorted) already painted as bitmaps and are skipped.
 fn draw(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only: Option<&Pass>, warp: Option<&Warp>, painted_bitmaps: &[usize]) {
+    draw_fitted(layout, transform, sink, only, warp, painted_bitmaps, None);
+}
+
+/// [`draw`] with the glyphs in `hints` hinted to the pixel grid of `transform`.
+fn draw_fitted(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, only: Option<&Pass>, warp: Option<&Warp>, painted_bitmaps: &[usize], hints: Option<&Hints>) {
     let glyphs: Box<dyn Iterator<Item = (usize, &PlacedGlyph)>> = match only {
         Some(p) => Box::new(p.glyphs.iter().filter_map(|&i| Some((i, layout.glyphs.get(i)?)))),
         None => Box::new(layout.glyphs.iter().enumerate()),
     };
     let glyphs = glyphs.filter(|(i, _)| painted_bitmaps.binary_search(i).is_err()).map(|(_, g)| g);
-    draw_glyphs(layout, transform, sink, only.is_none(), warp, glyphs);
+    draw_glyphs(layout, transform, sink, only.is_none(), warp, glyphs, hints);
     let decorations: Box<dyn Iterator<Item = &DecorationRect>> = match only {
         Some(p) => Box::new(p.decorations.iter().filter_map(|&i| layout.decorations.get(i))),
         None => Box::new(layout.decorations.iter()),
@@ -410,6 +492,7 @@ fn draw_glyphs<'a>(
     bounds_only: bool,
     warp: Option<&Warp>,
     glyphs: impl Iterator<Item = &'a PlacedGlyph>,
+    hints: Option<&Hints>,
 ) {
     let mut glyphs = glyphs.peekable();
     let mut batch = Vec::with_capacity(GLYPH_BATCH);
@@ -420,7 +503,7 @@ fn draw_glyphs<'a>(
             .par_iter()
             .map(|g| {
                 let mut lines = Lines(Some(Vec::new()));
-                draw_one(layout, transform, &mut lines, bounds_only, warp, g);
+                draw_one(layout, transform, &mut lines, bounds_only, warp, g, hints);
                 lines.0
             })
             .collect();
@@ -434,7 +517,7 @@ fn draw_glyphs<'a>(
                 None => {
                     sink.lines(&lines);
                     lines.clear();
-                    draw_one(layout, transform, sink, bounds_only, warp, g);
+                    draw_one(layout, transform, sink, bounds_only, warp, g, hints);
                 }
             }
         }
@@ -451,15 +534,16 @@ fn draw_glyphs<'a>(
     bounds_only: bool,
     warp: Option<&Warp>,
     glyphs: impl Iterator<Item = &'a PlacedGlyph>,
+    hints: Option<&Hints>,
 ) {
     for g in glyphs {
-        draw_one(layout, transform, sink, bounds_only, warp, g);
+        draw_one(layout, transform, sink, bounds_only, warp, g, hints);
     }
 }
 
 /// One glyph of [`draw`] into `sink`. A colour glyph adds only its extent, and only when
 /// `bounds_only`: its paint is [`paint_color_glyphs`]'s.
-fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bounds_only: bool, warp: Option<&Warp>, g: &PlacedGlyph) {
+fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bounds_only: bool, warp: Option<&Warp>, g: &PlacedGlyph, hints: Option<&Hints>) {
     let st = &layout.styles[g.style as usize];
     let face = &layout.faces[g.face as usize];
     let Ok(font) = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index) else {
@@ -496,17 +580,43 @@ fn draw_one(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, bo
     let Some(outline) = font.outline_glyphs().get(GlyphId::new(g.id)) else {
         return;
     };
-    let settings = || DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords));
+    // Hinted: the outline comes in pixels at the device size (`scale` times the text size), so it
+    // is drawn scaled back by 1 / scale, and the baseline moves to a whole device pixel.
+    let hinted = hints.filter(|_| bend.is_none() && g.orient == GlyphOrient::Horizontal).and_then(|h| h.by.get(&(g.face, g.style)));
+    let (glyph, unit) = match hinted {
+        Some((_, scale)) => {
+            let mut glyph = glyph;
+            if knobs().snap {
+                let (_, y) = transform.apply(glyph.0[4], glyph.0[5]);
+                let snapped = if knobs().snap26 { ((y * 64.0).round() / 64.0 + 0.5).floor() } else { y.round() };
+                glyph.0[5] += (snapped - y) / transform.0[3];
+            }
+            (glyph.mul(&Xform([1.0 / scale, 0.0, 0.0, 1.0 / scale, 0.0, 0.0])), *scale)
+        }
+        None => (glyph, 1.0),
+    };
+    let settings = || match hinted {
+        Some((inst, _)) => DrawSettings::hinted(inst, false),
+        None => DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords)),
+    };
     // Faux bold thickens the outline in font units, before faux italic and scaling, so the
     // slant and proportions apply to the bold shape as they do to a real bold face. Other
     // glyphs draw straight into the pen.
     let mut bold = None;
     if st.faux_bold || face.embolden {
         let mut shape = crate::embolden::Outline::default();
-        if outline.draw(settings(), &mut shape).is_err() {
+        let drawn = if hinted.is_some() && !knobs().fb_after_hint {
+            outline.draw(DrawSettings::unhinted(Size::new((f64::from(face.size_px) * unit) as f32), LocationRef::new(&coords)), &mut shape)
+        } else {
+            outline.draw(settings(), &mut shape)
+        };
+        if drawn.is_err() {
             return;
         }
-        shape.embolden(f64::from(faux_bold_radius(face.size_px)));
+        let r = f64::from(faux_bold_radius(face.size_px)) * unit;
+        let [fx, fy, dx, dy] = knobs().fb;
+        shape.embolden_xy(r * fx, r * fy);
+        shape.translate(r * dx, r * dy);
         bold = Some(shape);
     }
     let settings = settings();
@@ -777,7 +887,7 @@ fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> Xfor
     let Some(st) = layout.styles.get(g.style as usize) else { return Xform([1.0, 0.0, 0.0, -1.0, g.x as f64, g.y as f64]) };
     let hs = f64::from(effective_horizontal_scale(st));
     let vs = if st.vertical_scale > 0.0 { st.vertical_scale } else { 1.0 } as f64;
-    let skew_deg = if st.faux_italic { FAUX_ITALIC_DEG } else { 0.0 } + face_skew_deg;
+    let skew_deg = if st.faux_italic { knobs().fi_deg } else { 0.0 } + face_skew_deg;
     let skew = (skew_deg as f64).to_radians().tan() * vs;
     let shift = (st.baseline_shift_pt * layout.px_per_pt) as f64;
     let (x, y) = (g.x as f64, g.y as f64);
@@ -871,8 +981,12 @@ pub fn ink_rect_warped(layout: &TextLayout, transform: &Affine, warp: Option<&Wa
 
 /// Missing ink has an empty rectangle. Ink outside the supported span is a refusal.
 fn checked_ink_rect(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>) -> Result<Rect, Rect> {
+    checked_ink_rect_fitted(layout, transform, warp, None)
+}
+
+fn checked_ink_rect_fitted(layout: &TextLayout, transform: &Affine, warp: Option<&Warp>, hints: Option<&Hints>) -> Result<Rect, Rect> {
     let mut b = Bounds::default();
-    draw(layout, &Xform(transform.m), &mut b, None, warp, &[]);
+    draw_fitted(layout, &Xform(transform.m), &mut b, None, warp, &[], hints);
     b.rect.map_or(Ok(Rect::EMPTY), rect_from_bounds)
 }
 
@@ -912,7 +1026,7 @@ pub fn renders(layout: &TextLayout, transform: &Affine, format: PixelFormat, war
     let colors = visible_color_passes(layout, warp);
     !colors.is_empty()
         && raster_budget(rect, format, colors.iter().any(|(_, bold, _)| *bold)).is_some()
-        && plan_color_passes(layout, transform, warp, rect, &colors, true).is_some()
+        && plan_color_passes(layout, transform, warp, rect, &colors, true, None).is_some()
         && !paints_color_glyphs(layout, warp)
 }
 
@@ -942,7 +1056,9 @@ pub(crate) fn rasterize_passes(
     max_pass_pixels: u64,
 ) -> Result<Rendered, Rect> {
     let format = PixelFormat { alpha: true, ..format };
-    let rect = checked_ink_rect(layout, transform, warp)?;
+    let hints = Hints::new(layout, &Xform(transform.m), warp, antialias);
+    let hints = hints.as_ref();
+    let rect = checked_ink_rect_fitted(layout, transform, warp, hints)?;
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     if !fits_pixel_budget(rect) {
         return Err(rect);
@@ -955,7 +1071,7 @@ pub(crate) fn rasterize_passes(
     let stride = n + 1;
     let any_bold = colors.iter().any(|(_, b, _)| *b);
     let budget = raster_budget(rect, format, any_bold).ok_or(rect)?;
-    let (xf, pass_rects, pass_pixels) = plan_color_passes(layout, transform, warp, rect, &colors, per_colour).ok_or(rect)?;
+    let (xf, pass_rects, pass_pixels) = plan_color_passes(layout, transform, warp, rect, &colors, per_colour, hints).ok_or(rect)?;
     let work = max_pass_pixels.checked_sub(pass_pixels).ok_or(rect)?;
     // Premultiplied accumulation.
     let mut acc = zeroed(w * h * stride).ok_or(rect)?;
@@ -978,7 +1094,7 @@ pub(crate) fn rasterize_passes(
         let (sw, sh) = (sub.width() as usize, sub.height() as usize);
         let xf = Xform([1.0, 0.0, 0.0, 1.0, -sub.x0 as f64, -sub.y0 as f64]).mul(&xf);
         let mut cov = Coverage::try_new(sw, sh).ok_or(rect)?;
-        draw(layout, &xf, &mut cov, Some(pass), warp, &painted_bitmaps);
+        draw_fitted(layout, &xf, &mut cov, Some(pass), warp, &painted_bitmaps, hints);
         let cov = cov.finish().ok_or(rect)?;
         let comps = color_in(&format, c);
         let a = c.alpha.clamp(0.0, 1.0);
