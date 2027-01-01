@@ -32,7 +32,7 @@ fn deleting_an_unknown_workspace_errors_and_deletes_nothing() {
     save(&mut app, "Keep").unwrap();
     let before = app.workspaces.set.saved.clone();
     let error = call(&mut app, "workspace.delete", json!({"name": "nope"})).expect_err("an unknown name errors");
-    assert_eq!(error, "no saved workspace \"nope\"", "the error says why");
+    assert_eq!(error, "no workspace \"nope\"", "the error says why");
     assert_eq!(app.workspaces.set.saved, before, "nothing was deleted");
 }
 
@@ -96,9 +96,9 @@ fn menu_and_shortcut_paths_still_show_a_refusal_in_the_status_bar() {
     // the refusal in the status bar.
     let ran = crate::app::framework::run_command(&mut app, &ctx, &CommandRef::with_params("workspace.delete", json!({"name": "nope"})));
     assert!(ran, "the workspace source owns workspace.delete");
-    assert_eq!(app.ui.status, "no saved workspace \"nope\"");
+    assert_eq!(app.ui.status, "no workspace \"nope\"");
     assert!(app.ui.status_error, "the status is an error");
     // The reply is still not lost through the short id.
     let error = call(&mut app, "workspace.delete", json!({"name": "nope"})).expect_err("still an error");
-    assert_eq!(error, "no saved workspace \"nope\"");
+    assert_eq!(error, "no workspace \"nope\"");
 }
