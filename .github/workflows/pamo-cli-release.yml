@@ -1,5 +1,5 @@
-# Builds photocraft-cli for Linux from this branch (PhotoCraft 0.25.0 plus the every-line composer
-# patch) and publishes it as a GitHub release of this fork. Not an official PhotoCraft release:
+# Builds photocraft-cli for Linux from this branch (PhotoCraft 0.25.0 plus the patches in
+# PATCHES.md) and publishes it as a GitHub release of this fork. Not an official PhotoCraft release:
 # unsigned, CLI only. Same build recipe as packaging/linux/package.sh (release profile, locked,
 # heif feature, craft-i18n language data embedded).
 name: Patched CLI release

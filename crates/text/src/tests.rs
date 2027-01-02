@@ -911,11 +911,16 @@ fn faux_bold_at_display_sizes_grows_the_outline_by_size_over_72() {
         // the "i" sits further right by the H's wider advance (55/2048 em, as in Photoshop).
         let ring = crate::render::faux_bold_radius(px);
         let grew = (brect.width() - prect.width()) as f32;
-        let expected = 2.0 * ring + 55.0 / 2048.0 * px;
+        // On the grid faux bold adds 1/36 of the size across and 0.027 of it to the advance.
+        let on = crate::grid_fit::enabled();
+        let expected = if on { (1.0 / 36.0 + 0.027) * px } else { 2.0 * ring + 55.0 / 2048.0 * px };
         assert!((grew - expected).abs() <= 1.5, "{px} px: width grew {grew}, expected about {expected}");
         // Heavier by the perimeter's worth of ink. Pinned per size, because a thicker ring here is
         // exactly the jump a PSD's faux-bold layer shows when a click re-renders it.
         ratios.push(bold / plain);
+    }
+    if crate::grid_fit::enabled() {
+        return; // The ratios below are the ring's.
     }
     // Plain text's ink grows with the size, so the bold/plain ratio falls as the ring does relative
     // to the stems: 1.9x at 12 px (the floor), about 1.35x at 120 px, 1.24x at 200 px.
@@ -945,7 +950,9 @@ fn faux_bold_widens_every_advance_like_photoshop() {
         }
         e.layout(&t, 72.0).clusters.iter().map(|c| if vertical { c.x } else { c.x + c.advance }).collect::<Vec<f32>>()
     };
-    for (italic, units, hs) in [(false, 55.0, 1.0), (true, 59.0, 1.0), (false, 55.0, 0.5)] {
+    // Type drawn on the grid takes the exact 0.027 and 0.029 em that later versions store.
+    let (one, both) = if crate::grid_fit::enabled() { (0.027 * 2048.0, 0.029 * 2048.0) } else { (55.0, 59.0) };
+    for (italic, units, hs) in [(false, one, 1.0), (true, both, 1.0), (false, one, 0.5)] {
         let base = CharStyle { faux_italic: italic, horizontal_scale: hs, ..Default::default() };
         let plain = xs(&mut e, base.clone(), false);
         let bold = xs(&mut e, CharStyle { faux_bold: true, ..base }, false);
@@ -1463,6 +1470,20 @@ fn txt2_with_alternates(text: &str, styles: &[(usize, String)], alternates: &[(u
     }
     v.extend_from_slice(b"] >> >> >> ] >>");
     v
+}
+
+/// Photoshop leaves the number out for the first alternate. Type drawn on the grid reads it so;
+/// without that the character keeps its default glyph, as it always did.
+#[test]
+fn a_glyph_alternate_without_a_number_is_the_first() {
+    let text = "MIKA";
+    let tysh = with_text_index(&crate::psd::build_tysh(&styled(text, CharStyle::default()), 72.0, None).unwrap(), 0);
+    let prev = txt2_with_alternates(text, &[(5, "/11 1 /28 false".into())], &[(3, ""), (1, "/0 << /0 257 /1 (salt) >>"), (1, "")]);
+    let mut back = crate::psd::text_layer_from_tysh(&tysh, 72.0).unwrap();
+    crate::psd::apply_txt2(&mut back, &tysh, &crate::psd::parse_txt2(&prev).unwrap());
+    let last = back.char_runs().last().unwrap().style.features.iter().any(|f| f.tag == "salt" && f.value == 1);
+    assert_eq!(last, crate::grid_fit::enabled());
+    assert_eq!(crate::psd::build_txt2(&[(0, &back)], Some(&prev)), prev, "an unedited save keeps the file's block");
 }
 
 /// A character set to one of its alternates in Photoshop (the Glyphs panel) is kept only in
@@ -5242,6 +5263,9 @@ fn rtl_trailing_spaces_keep_point_and_justified_last_lines_on_their_edge() {
 /// A joiner shaped into a visible glyph's ligature keeps that advance inside the line.
 #[test]
 fn trailing_space_before_a_joiner_keeps_point_text_alignment() {
+    if crate::grid_fit::enabled() {
+        return; // There the space that ends aligned point text counts: `aligned_lines_leave_out_the_last_tracking`.
+    }
     let mut e = TextEngine::new();
     for hs in [1.0f32, 0.5] {
         for align in [TextAlign::Right, TextAlign::Center] {
@@ -5627,7 +5651,13 @@ fn whole_pixel_spacing_keeps_alignment_and_the_line_extent() {
     let whole = |v: f32| (v - v.round()).abs() < 1e-3;
     assert!(!whole(exact.x1 - exact.x0), "the sample needs a fractional width: {exact:?}");
     assert!(whole(snapped.x1 - snapped.x0), "{snapped:?}");
-    assert!((snapped.x0 + snapped.x1).abs() < 0.01, "centred on the anchor: {snapped:?}");
+    // On the grid the space that ends the line counts when it is centred, so the ink lies further left.
+    let off_centre = snapped.x0 + snapped.x1;
+    if crate::grid_fit::enabled() {
+        assert!(off_centre < -1.0 && whole(off_centre), "centred with its space: {snapped:?}");
+    } else {
+        assert!(off_centre.abs() < 0.01, "centred on the anchor: {snapped:?}");
+    }
     // 14 characters before the trailing space, each moved by at most half a pixel.
     assert!(((snapped.x1 - snapped.x0) - (exact.x1 - exact.x0)).abs() <= 7.0, "{exact:?} vs {snapped:?}");
 }

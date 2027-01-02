@@ -55,7 +55,7 @@ pub(crate) use style::effective_horizontal_scale;
 #[cfg(test)]
 use style::{SMCP_PROBES, feature_list, small_caps_mode, variation_list};
 #[cfg(test)]
-pub(crate) use style::{hangul_runs, squeeze_punctuation, synthetic_bold};
+pub(crate) use style::{hangul_runs, space_capitals, squeeze_punctuation, synthetic_bold};
 pub use vertical::{VClass, vertical_class};
 
 /// Index of the run containing byte offset `off`, given each run's start offset (non-decreasing):
@@ -401,6 +401,14 @@ impl Layouter {
         // Glyph scaling is a horizontal scale of the paragraph's own on top of the characters'.
         spacing::scale_glyphs(&mut runs, &mut styles, &pranges, &pstyles);
         let run_starts = running_starts(runs.iter().map(|r| r.len));
+        if crate::grid_fit::enabled() {
+            for (st, &start) in styles.iter_mut().zip(&run_starts) {
+                let paragraph = pranges.partition_point(|r| r.start <= start).saturating_sub(1);
+                if pstyles.get(paragraph).is_some_and(|p| p.world_ready_composer) {
+                    style::space_capitals(st);
+                }
+            }
+        }
         let space_px = self.space_widths(fonts, &styles, &pstyles, k);
         let (box_rect, is_box) = match t.shape {
             TextShape::Box { x, y, width, height } => ((x, y, width, height), true),

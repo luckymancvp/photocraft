@@ -3,7 +3,7 @@ use super::{
     Affine, AntiAlias, Caps, CharStyle, Color, ColorMode, D, Descriptor, E, FontBaseline, Kerning, Orientation, ParagraphRun, ParagraphStyle, Point, TextAlign,
     TextLayer, TextRun, TextShape, TextWarp, TySh, dnum, ed, engine_data, enum_value, guess_from_postscript, parse_tysh,
 };
-use photocraft_doc::text::{DynamicLayout, DynamicPosition, DynamicText};
+use photocraft_doc::text::{DynamicLayout, DynamicPosition, DynamicText, ListSpacing, ListStyle};
 
 /// Parses the document's `Txt2` block (Photoshop's text engine data for all type layers).
 pub fn parse_txt2(data: &[u8]) -> Option<E> {
@@ -87,7 +87,7 @@ pub fn apply_txt2(layer: &mut TextLayer, tysh: &[u8], txt2: &E) {
     }
     layer.runs = runs;
     if is_numbered && let Some(paragraphs) = paragraphs {
-        apply_txt2_hyphenation(layer, text, paragraphs);
+        apply_txt2_hyphenation(layer, text, paragraphs, txt2.path(&["0", "9", "0"]).and_then(E::as_array));
     }
     layer.sync_summary();
 }
@@ -99,7 +99,7 @@ pub fn apply_txt2(layer: &mut TextLayer, tysh: &[u8], txt2: &E) {
 /// (`/9`) is not read: the layer's own type data (`AutoHyphenate`) holds it, and every release
 /// writes the user's choice there on an edit, while the block's `/9` of a file saved by an earlier
 /// release may still be the one it was opened with.
-fn apply_txt2_hyphenation(layer: &mut TextLayer, text: &str, runs: &[E]) {
+fn apply_txt2_hyphenation(layer: &mut TextLayer, text: &str, runs: &[E], lists: Option<&[E]>) {
     let lens = utf16_to_byte_lengths(text, &runs.iter().map(|r| r.get("1").and_then(E::as_f64).unwrap_or(0.0)).collect::<Vec<_>>());
     let props = runs.iter().map(|r| r.path(&["0", "0", "5"]));
     let segs: Vec<(usize, Option<&E>)> = lens.into_iter().zip(props).filter(|s| s.0 > 0).collect();
@@ -124,6 +124,11 @@ fn apply_txt2_hyphenation(layer: &mut TextLayer, text: &str, runs: &[E]) {
                 count("13", &mut style.hyphenate_limit);
                 style.hyphenation_zone = p.get("14").and_then(hyphenation_zone).unwrap_or(style.hyphenation_zone);
                 style.hyphenate_capitalized = p.get("15").and_then(E::as_bool).unwrap_or(style.hyphenate_capitalized);
+                // The composer: 0 Latin and East Asian, 1 world-ready. Only the grid-fitted raster tells them apart.
+                if crate::grid_fit::enabled() {
+                    style.world_ready_composer = p.get("35").and_then(E::as_i64) == Some(1);
+                    style.list = lists.and_then(|lists| txt2_list(p, lists)).or(style.list);
+                }
             }
             let len = piece_end - at;
             match out.last_mut().filter(|last| last.style == style) {
@@ -137,6 +142,26 @@ fn apply_txt2_hyphenation(layer: &mut TextLayer, text: &str, runs: &[E]) {
         }
     }
     layer.paragraphs = out;
+}
+
+/// The bulleted list the `Txt2` paragraph properties `p` make a paragraph an item of: `/36` is a
+/// list style of the block (`/0 /9 /0`), `/37` the level in it. A level has the indent of its text
+/// (`/1`), how far its first line starts from there (`/2`, negative) and what makes its markers
+/// (`/5`). The predefined styles that come first in every block have no levels, and levels that
+/// count have not been seen in a file: both give `None`.
+pub(crate) fn txt2_list(p: &E, lists: &[E]) -> Option<ListStyle> {
+    let index = |key: &str| p.get(key).and_then(E::as_i64).and_then(|i| usize::try_from(i).ok());
+    let tier = index("37").unwrap_or(0);
+    let level = lists.get(index("36")?)?.path(&["0", "5"]).and_then(E::as_array)?.get(tier)?;
+    let maker = level.get("5")?;
+    if !matches!(maker.get("99"), Some(E::Name(name)) if name == "BulletSequenceGenerator") {
+        return None;
+    }
+    let marker: String = ["0", "3", "1"].iter().filter_map(|key| maker.get(key).and_then(E::as_str)).collect();
+    let milli = |v: f64| (v.clamp(0.0, 1e6) * 1000.0).round() as u32;
+    let (indent, first) = (level.get("1").and_then(E::as_f64)?, level.get("2").and_then(E::as_f64)?);
+    let spacing = Some(ListSpacing { start: milli(indent + first), gap: milli(-first) });
+    (!marker.is_empty()).then(|| ListStyle { tier: tier as u32, spacing, ..ListStyle::bullet(&marker) })
 }
 
 /// `runs` split where the `Txt2` runs `segs` of `text` (UTF-16 length, value) change, each piece
@@ -182,7 +207,13 @@ fn split_at_txt2_runs<T>(runs: Vec<TextRun>, text: &str, segs: &[(f64, Option<T>
 fn txt2_alternate(entry: &E) -> Option<(String, u16)> {
     let pick = entry.path(&["0", "0"])?;
     let tag = pick.get("1").and_then(E::as_str).filter(|t| t.len() == 4 && t.is_ascii())?;
-    let n = pick.get("2").and_then(E::as_array)?.first()?.as_i64()?;
+    // Without a number it is the first alternate. Only the grid-fitted raster reads it so, so that
+    // files look as they did without it.
+    let n = match pick.get("2").and_then(E::as_array).and_then(|n| n.first()) {
+        Some(n) => n.as_i64()?,
+        None if crate::grid_fit::enabled() => 1,
+        None => return None,
+    };
     Some((tag.to_string(), u16::try_from(n).ok().filter(|n| *n > 0)?))
 }
 

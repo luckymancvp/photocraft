@@ -94,6 +94,15 @@ pub(super) fn feature_list(st: &CharStyle, small_caps: SmallCapsMode) -> Vec<Str
     feats
 }
 
+/// Gives all capitals the font's capital spacing (`cpsp`), as Photoshop's world-ready composer does
+/// and its Latin one doesn't (measured in Photoshop 2020 with Myriad Pro, whose `cpsp` adds 20
+/// thousandths of an em). A `cpsp` setting of the style's own wins.
+pub(crate) fn space_capitals(st: &mut CharStyle) {
+    if st.caps == Caps::AllCaps && !st.features.iter().any(|f| f.tag == "cpsp") {
+        st.features.push(photocraft_doc::text::FontFeature { tag: "cpsp".into(), value: 1 });
+    }
+}
+
 /// The OpenType feature that sets CJK characters on their proportional widths.
 pub(super) const PALT: &str = "\"palt\" 1";
 
@@ -126,6 +135,15 @@ pub(super) fn variation_list(st: &CharStyle) -> Vec<String> {
 /// run 59/2048 em; faux italic alone adds nothing. A justified Arial paragraph at 51.67 px and 98%
 /// measures the same 55/2048 em once its horizontal scale is applied, as it is to the advance.
 pub(super) fn faux_bold_spacing_em(st: &CharStyle) -> f32 {
+    // For type drawn on the grid: 27 and 29 thousandths exactly, which is what the pens stored by
+    // Photoshop 23 to 28 add to the font's own widths, themselves unrounded.
+    if crate::grid_fit::enabled() {
+        return match (st.faux_bold, st.faux_italic) {
+            (false, _) => 0.0,
+            (true, false) => 0.027,
+            (true, true) => 0.029,
+        };
+    }
     match (st.faux_bold, st.faux_italic) {
         (false, _) => 0.0,
         (true, false) => 55.0 / 2048.0,

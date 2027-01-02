@@ -11,7 +11,7 @@ use skrifa::{GlyphId, MetadataProvider};
 
 use crate::bitmap_glyphs;
 use crate::color_glyphs::{Ink, Limits, NoPaint, OutlineBounds, Painter, Shape};
-use crate::grid_fit::{self, Hinter};
+use crate::grid_fit::{self, Fit, Hinter};
 use crate::layout::{DecorationRect, GlyphOrient, PlacedGlyph, TextLayout, effective_horizontal_scale};
 use crate::raster::{Bounds, Coverage, LineSink, Pen, Xform, rect_to};
 use crate::warp::{Placement, Warp};
@@ -363,6 +363,28 @@ fn draw(
     }
 }
 
+/// The glyphs of `pass` into `cov`, `width` pixels wide, each sampled on the grid of `hinter`.
+fn draw_sampled(layout: &TextLayout, transform: &Xform, cov: &mut [f32], width: usize, pass: &Pass, painted_bitmaps: &[usize], hinter: &Hinter) {
+    struct All(Vec<Line>);
+    impl LineSink for All {
+        fn line(&mut self, p0: (f64, f64), p1: (f64, f64)) {
+            self.0.push((p0, p1));
+        }
+    }
+    let mut lines = All(Vec::new());
+    for &i in &pass.glyphs {
+        let Some(g) = layout.glyphs.get(i) else { continue };
+        if painted_bitmaps.binary_search(&i).is_ok() {
+            continue;
+        }
+        lines.0.clear();
+        draw_one(layout, transform, &mut lines, false, None, g, Some(hinter));
+        if let Some(raster) = hinter.raster(g) {
+            raster.sample(&lines.0, cov, width);
+        }
+    }
+}
+
 /// One underline or strikethrough of [`draw`] into `sink`: a closed outline, or nothing where the
 /// path of `warp` leaves no room for it.
 fn draw_decoration(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, warp: Option<&Warp>, d: &DecorationRect) {
@@ -521,32 +543,40 @@ fn draw_one(
     };
     let fit = hinter.and_then(|h| h.fit(g, &glyph));
     let glyph = fit.as_ref().map_or(glyph, |f| f.glyph);
-    // A hinted outline comes at its size on the pixel grid, `scale` times the text size.
-    let scale = fit.as_ref().map_or(1.0, |f| f.scale);
     let settings = || match &fit {
         // Not pedantic: a glyph whose program fails is drawn as far as the program got.
-        Some(f) => DrawSettings::hinted(f.instance, false),
-        None => DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords)),
+        Some(Fit { instance: Some(instance), .. }) => DrawSettings::hinted(instance, false),
+        _ => DrawSettings::unhinted(Size::new(face.size_px), LocationRef::new(&coords)),
     };
     // Faux bold thickens the outline in font units, before faux italic and scaling, so the
     // slant and proportions apply to the bold shape as they do to a real bold face. Other
     // glyphs draw straight into the pen.
     let mut bold = None;
-    if st.faux_bold || face.embolden {
+    let thicken = fit.as_ref().map(|f| f.thicken);
+    if (st.faux_bold || face.embolden) && thicken != Some(0.0) {
         let mut shape = crate::embolden::Outline::default();
         if outline.draw(settings(), &mut shape).is_err() {
             return;
         }
-        grid_fit::embolden(layout, &mut shape, f64::from(faux_bold_radius(face.size_px)) * scale);
+        match thicken {
+            Some(r) => shape.embolden(r),
+            None => grid_fit::embolden(layout, &mut shape, f64::from(faux_bold_radius(face.size_px))),
+        }
         bold = Some(shape);
     }
-    let settings = settings();
     match bend {
         Some(w) => {
             let mut ws = WarpSink { inner: &mut *sink, warp: w, post: *transform, baseline: None };
-            draw_glyph(&outline, settings, bold.as_ref(), &mut Pen::new(&mut ws, glyph));
+            draw_glyph(&outline, settings(), bold.as_ref(), &mut Pen::new(&mut ws, glyph));
         }
-        None => draw_glyph(&outline, settings, bold.as_ref(), &mut Pen::new(&mut *sink, transform.mul(&glyph))),
+        None => {
+            draw_glyph(&outline, settings(), bold.as_ref(), &mut Pen::new(&mut *sink, transform.mul(&glyph)));
+            // What faux bold adds to the samples, for the bounds.
+            if let Some((right, down)) = fit.as_ref().filter(|_| bounds_only).and_then(|f| f.raster.growth()) {
+                let grown = Xform([1.0, 0.0, 0.0, 1.0, right, down]).mul(&transform.mul(&glyph));
+                draw_glyph(&outline, settings(), None, &mut Pen::new(&mut *sink, grown));
+            }
+        }
     }
 }
 
@@ -809,12 +839,13 @@ pub(crate) fn vertical_scale(st: &CharStyle) -> f64 {
 
 /// Font units (scaled to px, y up) → text space for a placed glyph: scales, faux italic,
 /// baseline shift, and the vertical-type orientation.
-fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> Xform {
+pub(crate) fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> Xform {
     let Some(st) = layout.styles.get(g.style as usize) else { return Xform([1.0, 0.0, 0.0, -1.0, g.x as f64, g.y as f64]) };
     let hs = f64::from(effective_horizontal_scale(st));
     let vs = vertical_scale(st);
     let skew_deg = if st.faux_italic { grid_fit::faux_italic_degrees(layout) } else { 0.0 } + face_skew_deg;
-    let skew = (skew_deg as f64).to_radians().tan() * vs;
+    // The grid-fitted raster slants in font space, before the horizontal scale.
+    let skew = (skew_deg as f64).to_radians().tan() * if layout.grid_fit { hs } else { vs };
     let shift = (st.baseline_shift_pt * layout.px_per_pt) as f64;
     let (x, y) = (g.x as f64, g.y as f64);
     match g.orient {
@@ -1010,7 +1041,7 @@ pub(crate) fn rasterize_passes(
     // what remains, and are painted first so decorations still cover them.
     let before_bitmaps = limits.work;
     let painted_bitmaps = paint_bitmap_glyphs(layout, &xf, warp, &format, (acc.as_mut_slice(), (w, h)), &mut limits, &mut dirty_rows);
-    let edges = calibrated_edge_range(layout, transform, format, warp, antialias);
+    let edges = if hinter.is_some() { None } else { calibrated_edge_range(layout, transform, format, warp, antialias) };
     let antialias = grid_fit::coverage_mode(layout, antialias);
     for ((c, _, pass), sub) in colors.iter().zip(pass_rects) {
         if sub.is_empty() {
@@ -1019,8 +1050,17 @@ pub(crate) fn rasterize_passes(
         let (sw, sh) = (sub.width() as usize, sub.height() as usize);
         let xf = Xform([1.0, 0.0, 0.0, 1.0, -sub.x0 as f64, -sub.y0 as f64]).mul(&xf);
         let mut cov = Coverage::try_new(sw, sh).ok_or(rect)?;
-        draw(layout, &xf, &mut cov, Some(pass), warp, &painted_bitmaps, hinter);
-        let cov = cov.finish().ok_or(rect)?;
+        let cov = if let Some(hinter) = hinter {
+            // On the grid every glyph is sampled on its own; only decorations are plain areas.
+            let decorations = Pass { glyphs: Vec::new(), decorations: pass.decorations.clone() };
+            draw(layout, &xf, &mut cov, Some(&decorations), warp, &painted_bitmaps, Some(hinter));
+            let mut cov = cov.finish().ok_or(rect)?;
+            draw_sampled(layout, &xf, &mut cov, sw, pass, &painted_bitmaps, hinter);
+            cov
+        } else {
+            draw(layout, &xf, &mut cov, Some(pass), warp, &painted_bitmaps, None);
+            cov.finish().ok_or(rect)?
+        };
         let comps = color_in(&format, c);
         let a = c.alpha.clamp(0.0, 1.0);
         for (y, row) in cov.chunks(sw).enumerate() {

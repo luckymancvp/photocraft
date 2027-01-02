@@ -273,6 +273,10 @@ pub struct ParagraphStyle {
     /// false breaks one line at a time, filling each as far as it goes (its single-line composer,
     /// its default for new text).
     pub every_line_composer: bool,
+    /// Laid out by the reference application's world-ready composer, which spaces all capitals
+    /// and aligns tracked lines otherwise than its Latin one. Written only when set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub world_ready_composer: bool,
     /// A word hyphenates when it has more letters than this. The reference shows one less.
     pub hyphenate_word_size: u32,
     /// Fewest letters before the hyphen.
@@ -328,6 +332,7 @@ impl Default for ParagraphStyle {
             hyphenate: false,
             hanging_punctuation: false,
             every_line_composer: false,
+            world_ready_composer: false,
             hyphenate_word_size: 6,
             hyphenate_after_first: 2,
             hyphenate_before_last: 2,
@@ -378,11 +383,24 @@ pub struct ListStyle {
     pub tier: u32,
     /// The number of a numbered list's first item.
     pub start: u32,
+    /// Where a file's own list style puts marker and text; `None` for the measures of the layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<ListSpacing>,
+}
+
+/// The measures of a list level, in thousandths of a pixel of the text's own space (before the layer's
+/// transform), whatever the document's resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+pub struct ListSpacing {
+    /// From the paragraph's start to the marker.
+    pub start: u32,
+    /// From the marker's end to the text.
+    pub gap: u32,
 }
 
 impl Default for ListStyle {
     fn default() -> Self {
-        Self { marker: ListMarker::Bullet { marker: "\u{2022}".into() }, tier: 0, start: 1 }
+        Self { marker: ListMarker::Bullet { marker: "\u{2022}".into() }, tier: 0, start: 1, spacing: None }
     }
 }
 

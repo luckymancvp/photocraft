@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use parley::{PositionedLayoutItem, Run};
 use photocraft_doc::text::{CharStyle, Kerning, TextAlign};
+use skrifa::MetadataProvider;
 use skrifa::instance::NormalizedCoord;
 
 use super::area::{LineMetrics, line_metrics};
@@ -135,6 +136,8 @@ struct RunSpan {
     x0: f32,
     x1: f32,
     style: u32,
+    /// The underline of type drawn on the grid: its top below the baseline and its thickness, px.
+    underline: Option<(f32, f32)>,
 }
 
 /// The horizontal scale of each cluster of `run`, in visual order. A shaping run can span styles
@@ -644,8 +647,9 @@ fn push_decorations(out: &mut TextLayout, vertical: bool, gr: &GlyphRun<'_>, bas
         return;
     }
     if gr.style().underline.is_some() {
-        let y0 = baseline - rm.underline_offset - shift;
-        out.decorations.push(DecorationRect { x0, y0, x1, y1: y0 + rm.underline_size.max(1.0), style: si });
+        let (top, size) = span.underline.unwrap_or((-rm.underline_offset, rm.underline_size.max(1.0)));
+        let y0 = baseline + top - shift;
+        out.decorations.push(DecorationRect { x0, y0, x1, y1: y0 + size, style: si });
     }
     if gr.style().strikethrough.is_some() {
         let y0 = baseline - rm.strikethrough_offset - shift;
@@ -832,6 +836,39 @@ impl Para<'_> {
             };
         }
         (trailing_tabs, trailing_growth)
+    }
+
+    /// What the width a centred or right-aligned horizontal line is placed by has over its text's,
+    /// for type drawn on the grid. Measured in Photoshop 2020 (tracking 200 and -80, 50% horizontal
+    /// scale, faux bold, whose own widening stays):
+    /// - wrapped text leaves out the tracking after the last letter;
+    /// - point text also counts the spaces that end the line, and leaves out the tracking after the
+    ///   last of them.
+    ///
+    /// The world-ready composer of Photoshop 2020 shortens point text by one more tracking; text set
+    /// with it in Photoshop 26 and 27 is placed as here.
+    fn alignment_growth(&self, slots: &[KernSlot], kern_px: &[f32], hangs: &[bool]) -> f32 {
+        let env = self.env;
+        let aligned = matches!(self.ps.align, TextAlign::Center | TextAlign::Right);
+        if !crate::grid_fit::enabled() || !aligned || env.vertical || env.path_range.is_some() || slots.iter().any(|s| s.rtl) {
+            return 0.0;
+        }
+        let tracking = |s: &KernSlot| {
+            let at = self.map_offset(s.start);
+            let run = env.run_starts.partition_point(|&start| start <= at).saturating_sub(1);
+            let px = env.styles.get(run).map_or(0.0, |st| st.tracking / 1000.0 * s.size * effective_horizontal_scale(st));
+            env.whole_pixel.map_or(px, |step| round_to(px, step))
+        };
+        let Some(last) = slots.iter().rposition(|s| s.ink) else { return 0.0 };
+        let letter = tracking(&slots[last]);
+        let spaces = || (last + 1..slots.len()).filter(|&i| slots[i].space && hangs.get(i) == Some(&true));
+        let growth = if env.wraps {
+            -letter
+        } else {
+            let width: f32 = spaces().map(|i| slots[i].advance + kern_px.get(i).copied().unwrap_or(0.0)).map(|px| env.whole_pixel.map_or(px, |step| round_to(px, step))).sum();
+            width - spaces().last().map_or(letter, |i| tracking(&slots[i]))
+        };
+        if growth.is_finite() { growth } else { 0.0 }
     }
 
     /// Where the line's text (what doesn't hang off it) starts along its extent: box and area lines
@@ -1107,10 +1144,10 @@ impl Para<'_> {
             let width = kerned + slots.iter().map(|s| s.growth).sum::<f32>() - trailing_growth;
             (0.0, width, if env.path_range.is_some() { width } else { kerned })
         } else {
-            (span.lead, span.width, span.width)
+            (span.lead, span.width, span.width + self.alignment_growth(&slots, &kern_px, &hangs))
         };
         // The text between the hanging marks is what is aligned.
-        let x0 = self.line_start(f, placed - f.hang.0 - f.hang.1, span.kerning) - f.hang.0;
+        let x0 = self.line_start(f, placed - self.unaligned_lead(f.index) - f.hang.0 - f.hang.1, span.kerning) - f.hang.0;
         let dx = x0 - lead - m.offset;
         let lc = LineCtx { dx, baseline: f.baseline, slots: &slots, kern_px: &kern_px, line_index: out.lines.len() };
         let (g0, c0, d0) = (out.glyphs.len(), out.clusters.len(), out.decorations.len());
@@ -1201,7 +1238,15 @@ impl Para<'_> {
         }
         let first_glyph = state.owners.glyphs.len();
         self.push_glyphs(out, lc, state, gr, face, hs);
-        let span = RunSpan { x0: run_x0, x1: lc.dx + gr.offset() + gr.advance() + state.extra, style: si };
+        let underline = Some(run.font())
+            .filter(|_| crate::grid_fit::enabled() && gr.style().underline.is_some())
+            .and_then(|f| skrifa::FontRef::from_index(f.data.as_ref(), f.index).ok())
+            .and_then(|f| crate::grid_fit::underline(&f))
+            .map(|(top, size)| {
+                let em = run.font_size() * crate::render::vertical_scale(st) as f32;
+                (top * em, size * em)
+            });
+        let span = RunSpan { x0: run_x0, x1: lc.dx + gr.offset() + gr.advance() + state.extra, style: si, underline };
         let d = out.decorations.len();
         push_decorations(out, env.vertical, gr, lc.baseline, st.baseline_shift_pt * env.k, &span);
         // The run's decorations reach from its first glyph's character to its last's, and on over

@@ -2,7 +2,7 @@
 //! and is not part of the text.
 
 use photocraft_doc::TextLayer;
-use photocraft_doc::text::{CharStyle, ListStyle, Numbering, Orientation, ParagraphRun, ParagraphStyle, TextAlign, TextDirection, TextRun, TextShape};
+use photocraft_doc::text::{CharStyle, ListSpacing, ListStyle, Numbering, Orientation, ParagraphRun, ParagraphStyle, TextAlign, TextDirection, TextRun, TextShape};
 
 use crate::layout::GlyphOrient;
 use crate::{TextEngine, TextLayout};
@@ -252,4 +252,40 @@ fn right_to_left_punctuation_starts_a_right_to_left_paragraph() {
     for c in ['\u{7F7}', '\u{7F8}', '\u{7F9}', '\u{6DD}'] {
         assert!(!crate::digits::starts_rtl(&format!("{c}abc")), "{c:?}");
     }
+}
+
+/// An item whose file says where marker and text go (Photoshop 26): the text starts the gap after
+/// the marker's end, and a centred line is centred as if it had no marker.
+#[test]
+fn an_item_with_its_own_spacing_starts_the_gap_after_its_marker() {
+    let mut e = TextEngine::new();
+    let spacing = Some(ListSpacing { start: 0, gap: 18_000 });
+    let mut pens = |list: Option<ListStyle>, align, text: &str, dpi| {
+        let mut l = layer(&[(text, list)]);
+        l.paragraphs.iter_mut().for_each(|p| p.style.align = align);
+        e.layout(&l, dpi).glyphs.iter().map(|g| g.x).collect::<Vec<_>>()
+    };
+    // The measures are pixels, whatever the resolution.
+    for (align, dpi) in [(TextAlign::Left, 72.0), (TextAlign::Center, 72.0), (TextAlign::Left, 300.0)] {
+        let item = pens(Some(ListStyle { spacing, ..ListStyle::bullet("-") }), align, "nn", dpi);
+        let (plain, typed) = (pens(None, align, "nn", dpi), pens(None, align, "-nn", dpi));
+        assert!((item[0] - plain[0]).abs() < 0.02, "{align:?} {dpi}: the marker starts where the text would: {item:?} {plain:?}");
+        let text = item[item.len() - 2] - item[0];
+        assert!((text - (typed[1] - typed[0]) - 18.0).abs() < 0.02, "{align:?} {dpi}: {item:?} {typed:?}");
+    }
+}
+
+/// The list style of a `Txt2` paragraph: a bullet with its own measures. A predefined style has no levels.
+#[test]
+fn a_txt2_list_level_gives_marker_and_spacing() {
+    let block = |list: u32| {
+        format!("/0 << /9 << /0 [ << /0 << /0 (kPredefinedNumeric) /6 1 >> >> << /0 << /0 (1) /5 [ << /0 1 /1 18.0 /2 -18.0 /3 0 /5 << /99 /BulletSequenceGenerator /0 () /1 () /3 (-) >> /6 9 >> ] /6 0 >> >> ] >> >> /1 << /36 {list} /37 0 >>")
+    };
+    let list = |i| {
+        let d = crate::psd::parse_txt2(block(i).as_bytes()).unwrap();
+        crate::psd::txt2_list(d.get("1").unwrap(), d.path(&["0", "9", "0"]).and_then(|a| a.as_array()).unwrap())
+    };
+    let spacing = Some(ListSpacing { start: 0, gap: 18_000 });
+    assert_eq!(list(1), Some(ListStyle { spacing, ..ListStyle::bullet("-") }));
+    assert_eq!(list(0), None);
 }

@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use parley::{Alignment, AlignmentOptions, FontFeatures, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
-use photocraft_doc::text::{CharStyle, DesiredSpacing, ListMarker, ParagraphStyle, TextAlign, TextDirection};
+use photocraft_doc::text::{CharStyle, DesiredSpacing, ListMarker, ListSpacing, ParagraphStyle, TextAlign, TextDirection};
 
 use super::area::{AreaPasses, LineMetrics, MAX_AREA_PASSES, area_metrics, break_area, tight_room};
 use super::compose::{Room, break_every_line};
@@ -537,6 +537,9 @@ impl<'a> Para<'a> {
     pub(super) fn hang_list(&mut self, lcx: &mut LayoutContext<RunBrush>, fcx: &mut parley::FontContext) {
         let env = self.env;
         let Some(list) = self.ps.list.as_ref() else { return };
+        if let Some(spacing) = list.spacing {
+            return self.space_list(spacing, lcx, fcx);
+        }
         let em = match list.marker {
             ListMarker::Bullet { .. } => BULLET_INDENT_EM,
             ListMarker::Numbered { .. } => NUMBER_INDENT_EM,
@@ -547,7 +550,7 @@ impl<'a> Para<'a> {
         }
         let st = self.first_style();
         let px = st.size_pt * env.k;
-        let (shaped, drawn) = self.lead_advance(lcx, fcx);
+        let (shaped, drawn) = self.lead_advance(self.lead(), lcx, fcx);
         let fixed = env.whole_pixel.map_or(em * px, |step| (em * px / step).round() * step);
         // A paragraph's own hanging indent keeps its other lines where they are when it is wider.
         let width = fixed.max(drawn).max(-self.first_indent);
@@ -564,11 +567,37 @@ impl<'a> Para<'a> {
         self.avail = Some(avail);
     }
 
-    /// The advance of the direction mark and the list marker with its gap: as shaped, and as drawn
-    /// with horizontal scale and whole-pixel spacing.
-    fn lead_advance(&self, lcx: &mut LayoutContext<RunBrush>, fcx: &mut parley::FontContext) -> (f32, f32) {
+    /// Places marker and text of an item as the list style of its file says: the text starts the gap
+    /// after the marker's end, and the other lines of box text hang under it. Measured on Photoshop's
+    /// point text, left-aligned and centred.
+    fn space_list(&mut self, spacing: ListSpacing, lcx: &mut LayoutContext<RunBrush>, fcx: &mut parley::FontContext) {
         let env = self.env;
-        let lead = self.text_of(0..self.lead());
+        if env.vertical || self.marker.is_empty() || self.ps.direction == TextDirection::Rtl {
+            return;
+        }
+        let px = |milli: u32| milli as f32 / 1000.0;
+        let st = self.first_style();
+        let marker = self.lead() - LIST_MARKER_GAP.len_utf8();
+        let width = self.lead_advance(marker, lcx, fcx).1 + px(spacing.gap);
+        let shaped = self.lead_advance(self.lead(), lcx, fcx).0;
+        let letters = letter_spacing(st, st.size_pt * env.k, false) + width / self.break_scale - shaped;
+        let start = self.indent_start + px(spacing.start);
+        let hang = if env.is_box { width } else { 0.0 };
+        let avail = self.avail.map(|_| env.box_rect.2 - start - hang - self.indent_end);
+        if !letters.is_finite() || avail.is_some_and(|avail| !(avail >= st.size_pt * env.k)) {
+            return;
+        }
+        self.list_indent = Some((width, letters));
+        self.indent_start = start + hang;
+        self.first_indent -= hang;
+        self.avail = avail;
+    }
+
+    /// The advance of the direction mark and the list marker, and its gap if `end` is past it: as
+    /// shaped, and as drawn with horizontal scale and whole-pixel spacing.
+    fn lead_advance(&self, end: usize, lcx: &mut LayoutContext<RunBrush>, fcx: &mut parley::FontContext) -> (f32, f32) {
+        let env = self.env;
+        let lead = self.text_of(0..end);
         let mut b = lcx.ranged_builder(fcx, lead, 1.0, false);
         for p in style_props(self.first_style(), env.k, &self.fallback, self.si0 as u32, env.small_caps[self.si0], env.vertical) {
             b.push_default(p);
@@ -596,6 +625,13 @@ impl<'a> Para<'a> {
     /// The width the list marker and its gap take, where the item's other lines hang under its text.
     pub(super) fn list_indent(&self) -> Option<f32> {
         self.list_indent.map(|(width, _)| width)
+    }
+
+    /// What the marker and gap of an item whose file says where they go take of the line `index`:
+    /// the line is aligned as if they were not there.
+    pub(super) fn unaligned_lead(&self, index: usize) -> f32 {
+        let own = self.ps.list.as_ref().is_some_and(|list| list.spacing.is_some());
+        self.list_indent().filter(|_| own && index == 0).unwrap_or(0.0)
     }
 
     /// The upright roman characters of vertical type, which are set one per em: the range in the

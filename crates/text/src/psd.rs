@@ -42,6 +42,8 @@ pub use import::{
     OPENTYPE_KEYS, TXT2_FEATURES, TXT2_STYLISTIC_SETS, apply_txt2, apply_txt2_frame, apply_txt2_path, parse_txt2, refine_legacy_point_origin,
     resolve_unstored_composers, restore_dynamic_text, text_layer_from_tysh,
 };
+#[cfg(test)]
+pub(crate) use import::txt2_list;
 pub(crate) use import::{arr_f, char_style, para_style, postscript_for, utf16_to_byte_lengths};
 
 /// Parsed `TySh` contents.
